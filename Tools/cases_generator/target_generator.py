@@ -31,16 +31,6 @@ def write_opcode_targets(analysis: Analysis, out: CWriter) -> None:
     for target in targets:
         out.emit(target)
     out.emit("};\n")
-    targets = ["&&_unknown_opcode,\n"] * 256
-    for name, op in analysis.opmap.items():
-        if op < 256:
-            targets[op] = f"&&TARGET_TRACE_RECORD,\n"
-    out.emit("#if _Py_TIER2\n")
-    out.emit("static void *opcode_tracing_targets_table[256] = {\n")
-    for target in targets:
-        out.emit(target)
-    out.emit("};\n")
-    out.emit(f"#endif\n")
     out.emit("#else /* _Py_TAIL_CALL_INTERP */\n")
 
 def function_proto(name: str) -> str:
@@ -50,9 +40,6 @@ def function_proto(name: str) -> str:
 def write_tailcall_dispatch_table(analysis: Analysis, out: CWriter) -> None:
     out.emit("static py_tail_call_funcptr instruction_funcptr_handler_table[256];\n")
     out.emit("\n")
-    out.emit("static py_tail_call_funcptr instruction_funcptr_tracing_table[256];\n")
-    out.emit("\n")
-
     # Emit function prototypes for labels.
     for name in analysis.labels:
         out.emit(f"{function_proto(name)};\n")
@@ -81,15 +68,6 @@ def write_tailcall_dispatch_table(analysis: Analysis, out: CWriter) -> None:
             out.emit(f"[{rest}] = _TAIL_CALL_UNKNOWN_OPCODE,\n")
     out.emit("};\n")
 
-    # Emit the tracing dispatch table.
-    out.emit("static py_tail_call_funcptr instruction_funcptr_tracing_table[256] = {\n")
-    for name in sorted(analysis.instructions.keys()):
-        out.emit(f"[{name}] = _TAIL_CALL_TRACE_RECORD,\n")
-    named_values = analysis.opmap.values()
-    for rest in range(256):
-        if rest not in named_values:
-            out.emit(f"[{rest}] = _TAIL_CALL_UNKNOWN_OPCODE,\n")
-    out.emit("};\n")
     outfile.write("#endif /* _Py_TAIL_CALL_INTERP */\n")
 
 arg_parser = argparse.ArgumentParser(

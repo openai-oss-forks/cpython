@@ -440,23 +440,7 @@ typedef struct _rare_events {
 } _rare_events;
 
 // Optimization configuration for the interpreter.
-// This groups all thresholds and optimization flags for both JIT and interpreter.
 typedef struct _PyOptimizationConfig {
-    // Interpreter optimization thresholds
-    uint16_t jump_backward_initial_value;
-    uint16_t jump_backward_initial_backoff;
-
-    uint16_t resume_initial_value;
-    uint16_t resume_initial_backoff;
-
-    // JIT optimization thresholds
-    uint16_t side_exit_initial_value;
-    uint16_t side_exit_initial_backoff;
-
-    // Trace fitness thresholds
-    uint16_t fitness_initial;
-
-    // Optimization flags
     bool specialization_enabled;
     bool uops_optimize_enabled;
 } _PyOptimizationConfig;
@@ -1001,17 +985,15 @@ struct _is {
     _PyStackRef common_consts[NUM_COMMON_CONSTANTS];
     bool jit;
     bool compiling;
+    PyMutex jit_mutex;
 
     // Optimization configuration (thresholds and flags for JIT and interpreter)
     _PyOptimizationConfig opt_config;
+    PyMutex executor_mutex;
     _PyBloomFilter *executor_blooms;             // Contiguous bloom filter array
     struct _PyExecutorObject **executor_ptrs;    // Corresponding executor pointer array
     size_t executor_count;                       // Number of valid executors
     size_t executor_capacity;                    // Array capacity
-    struct _PyExecutorObject *executor_deletion_list_head;
-    struct _PyExecutorObject *cold_executor;
-    struct _PyExecutorObject *cold_dynamic_executor;
-    size_t executor_creation_counter;
     _rare_events rare_events;
     PyDict_WatchCallback builtins_dict_watcher;
 

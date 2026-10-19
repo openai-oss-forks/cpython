@@ -79,45 +79,23 @@ address_in_executor_array(_PyExecutorObject **ptrs, size_t count, uintptr_t addr
     return 0;
 }
 
-static int
-address_in_executor_list(_PyExecutorObject *head, uintptr_t addr)
-{
-    for (_PyExecutorObject *exec = head;
-         exec != NULL;
-         exec = exec->vm_data.links.next)
-    {
-        if (exec->jit_code == NULL || exec->jit_size == 0) {
-            continue;
-        }
-        uintptr_t start = (uintptr_t)exec->jit_code;
-        uintptr_t end = start + exec->jit_size;
-        if (addr >= start && addr < end) {
-            return 1;
-        }
-    }
-    return 0;
-}
-
 PyAPI_FUNC(int)
 _PyJIT_AddressInJitCode(PyInterpreterState *interp, uintptr_t addr)
 {
     if (interp == NULL) {
         return 0;
     }
-    if (address_in_executor_array(interp->executor_ptrs, interp->executor_count, addr)) {
-        return 1;
-    }
-    if (address_in_executor_list(interp->executor_deletion_list_head, addr)) {
-        return 1;
-    }
-    return 0;
+    FT_MUTEX_LOCK(&interp->executor_mutex);
+    int found = address_in_executor_array(interp->executor_ptrs, interp->executor_count, addr);
+    FT_MUTEX_UNLOCK(&interp->executor_mutex);
+    return found;
 }
 
 static unsigned char *
 jit_alloc(size_t size)
 {
     if (size > PY_MAX_JIT_CODE_SIZE) {
-        jit_error("code too big; refactor bytecodes.c to keep uop size down, or reduce maximum trace length.");
+        jit_error("code too big; refactor bytecodes.c to keep uop size down, or reduce the compilation-unit limit.");
         return NULL;
     }
     assert(size);
@@ -203,7 +181,7 @@ typedef struct {
 typedef struct {
     symbol_state trampolines;
     symbol_state got_symbols;
-    uintptr_t instruction_starts[UOP_MAX_TRACE_LENGTH];
+    uintptr_t *instruction_starts;
 } jit_state;
 
 // Warning! AArch64 requires you to get your hands dirty. These are your gloves:
@@ -639,17 +617,26 @@ combine_symbol_mask(const symbol_mask src, symbol_mask dest)
     }
 }
 
-// Compiles executor in-place. Don't forget to call _PyJIT_Free later!
 int
-_PyJIT_Compile(_PyExecutorObject *executor, const _PyUOpInstruction trace[], size_t length)
+_PyJIT_Compile(_PyExecutorObject *executor, const _PyUOpInstruction uops[], size_t length)
 {
+    assert(length > 0);
+    assert(executor->jit_code == NULL);
+    assert(executor->jit_size == 0);
+    assert(executor->jit_registration == NULL);
     const StencilGroup *group;
-    // Loop once to find the total compiled size:
+    jit_state state = {0};
+    int result = -1;
+    state.instruction_starts = PyMem_Malloc(length * sizeof(*state.instruction_starts));
+    if (state.instruction_starts == NULL) {
+        jit_error("unable to allocate memory");
+        goto done;
+    }
+    // First, calculate the size and location of each emitted instruction.
     size_t code_size = 0;
     size_t data_size = 0;
-    jit_state state = {0};
     for (size_t i = 0; i < length; i++) {
-        const _PyUOpInstruction *instruction = &trace[i];
+        const _PyUOpInstruction *instruction = &uops[i];
         group = &stencil_groups[instruction->opcode];
         state.instruction_starts[i] = code_size;
         code_size += group->code_size;
@@ -662,7 +649,7 @@ _PyJIT_Compile(_PyExecutorObject *executor, const _PyUOpInstruction trace[], siz
     data_size += group->data_size;
     combine_symbol_mask(group->trampoline_mask, state.trampolines.mask);
     combine_symbol_mask(group->got_mask, state.got_symbols.mask);
-    // Calculate the size of the trampolines required by the whole trace
+    // Calculate the size of the trampolines required by the executor.
     for (size_t i = 0; i < Py_ARRAY_LENGTH(state.trampolines.mask); i++) {
         state.trampolines.size += _Py_popcount32(state.trampolines.mask[i]) * TRAMPOLINE_SIZE;
     }
@@ -677,7 +664,7 @@ _PyJIT_Compile(_PyExecutorObject *executor, const _PyUOpInstruction trace[], siz
     size_t total_size = code_size + state.trampolines.size + code_padding + data_size + state.got_symbols.size + padding;
     unsigned char *memory = jit_alloc(total_size);
     if (memory == NULL) {
-        return -1;
+        goto done;
     }
     // Collect memory stats
     OPT_STAT_ADD(jit_total_memory_size, total_size);
@@ -695,10 +682,10 @@ _PyJIT_Compile(_PyExecutorObject *executor, const _PyUOpInstruction trace[], siz
     unsigned char *code = memory;
     state.trampolines.mem = memory + code_size;
     unsigned char *data = memory + code_size + state.trampolines.size + code_padding;
-    assert(trace[0].opcode == _START_EXECUTOR_r00 || trace[0].opcode == _COLD_EXIT_r00 || trace[0].opcode == _COLD_DYNAMIC_EXIT_r00);
+    assert(uops[0].opcode == _START_EXECUTOR_r00);
     state.got_symbols.mem = data + data_size;
     for (size_t i = 0; i < length; i++) {
-        const _PyUOpInstruction *instruction = &trace[i];
+        const _PyUOpInstruction *instruction = &uops[i];
         group = &stencil_groups[instruction->opcode];
         group->emit(code, data, executor, instruction, &state);
         code += group->code_size;
@@ -713,16 +700,17 @@ _PyJIT_Compile(_PyExecutorObject *executor, const _PyUOpInstruction trace[], siz
     assert(data == memory + code_size + state.trampolines.size + code_padding + data_size);
     if (mark_executable(memory, total_size)) {
         jit_free(memory, total_size);
-        return -1;
+        goto done;
     }
+    size_t registered_size = code_size + state.trampolines.size;
     executor->jit_code = memory;
     executor->jit_size = total_size;
-    executor->jit_registration = _PyJit_RegisterCode(
-        memory,
-        code_size + state.trampolines.size,
-        "jit",
-        "executor");
-    return 0;
+    executor->jit_registration = _PyJit_RegisterCode(memory, registered_size, "jit", "executor");
+    result = 0;
+
+done:
+    PyMem_Free(state.instruction_starts);
+    return result;
 }
 
 // Free executor's memory allocated with _PyJIT_Compile

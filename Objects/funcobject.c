@@ -366,6 +366,21 @@ _PyFunction_ClearCodeByVersion(uint32_t version)
 #endif
 }
 
+PyFunctionObject *
+_PyFunction_LookupByVersion(uint32_t version)
+{
+#ifdef Py_GIL_DISABLED
+    return NULL;
+#else
+    PyInterpreterState *interp = _PyInterpreterState_GET();
+    struct _func_version_cache_item *slot = get_cache_item(interp, version);
+    if (slot->func != NULL && slot->func->func_version == version) {
+        return slot->func;
+    }
+    return NULL;
+#endif
+}
+
 uint32_t
 _PyFunction_GetVersionForCurrentState(PyFunctionObject *func)
 {

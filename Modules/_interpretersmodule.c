@@ -6,7 +6,7 @@
 #endif
 
 #include "Python.h"
-#include "pycore_code.h"          // _PyCode_HAS_EXECUTORS()
+#include "pycore_code.h"          // _PyCode_HAS_EXECUTOR()
 #include "pycore_crossinterp.h"   // _PyXIData_t
 #include "pycore_pyerrors.h"      // _PyErr_GetRaisedException()
 #include "pycore_interp.h"        // _PyInterpreterState_IDIncref()

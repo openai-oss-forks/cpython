@@ -31,6 +31,9 @@ _PyFunction_IsVersionValid(uint32_t version)
 PyAPI_FUNC(uint32_t) _PyFunction_GetVersionForCurrentState(PyFunctionObject *func);
 PyAPI_FUNC(void) _PyFunction_SetVersion(PyFunctionObject *func, uint32_t version);
 void _PyFunction_ClearCodeByVersion(uint32_t version);
+// Return a borrowed reference to the function cached for `version`, or NULL.
+// Function-version lookup is not available in free-threaded builds.
+extern PyFunctionObject *_PyFunction_LookupByVersion(uint32_t version);
 
 extern PyObject *_Py_set_function_type_params(
     PyThreadState* unused, PyObject *func, PyObject *type_params);

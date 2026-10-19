@@ -26,7 +26,6 @@ typedef struct _Py_UOpsAbstractFrame _Py_UOpsAbstractFrame;
 #define sym_matches_type_version _Py_uop_sym_matches_type_version
 #define sym_get_type_version _Py_uop_sym_get_type_version
 #define sym_get_type _Py_uop_sym_get_type
-#define sym_has_type _Py_uop_sym_has_type
 #define sym_set_null(SYM) _Py_uop_sym_set_null(ctx, SYM)
 #define sym_set_non_null(SYM) _Py_uop_sym_set_non_null(ctx, SYM)
 #define sym_set_type(SYM, TYPE) _Py_uop_sym_set_type(ctx, SYM, TYPE)
@@ -46,14 +45,6 @@ typedef struct _Py_UOpsAbstractFrame _Py_UOpsAbstractFrame;
 #define sym_new_truthiness _Py_uop_sym_new_truthiness
 #define sym_new_predicate _Py_uop_sym_new_predicate
 #define sym_apply_predicate_narrowing _Py_uop_sym_apply_predicate_narrowing
-#define sym_set_recorded_type(SYM, TYPE) _Py_uop_sym_set_recorded_type(ctx, SYM, TYPE)
-#define sym_set_recorded_value(SYM, VAL) _Py_uop_sym_set_recorded_value(ctx, SYM, VAL)
-#define sym_set_recorded_gen_func(SYM, VAL) _Py_uop_sym_set_recorded_gen_func(ctx, SYM, VAL)
-#define sym_get_probable_func_code _Py_uop_sym_get_probable_func_code
-#define sym_get_probable_value _Py_uop_sym_get_probable_value
-#define sym_get_probable_type _Py_uop_sym_get_probable_type
-#define sym_set_stack_depth(DEPTH, SP) _Py_uop_sym_set_stack_depth(ctx, DEPTH, SP)
-
 extern int
 optimize_to_bool(
     _PyUOpInstruction *this_instr,
@@ -62,9 +53,6 @@ optimize_to_bool(
     JitOptSymbol **result_ptr,
     uint16_t prefix, uint16_t suffix);
 
-extern void
-eliminate_pop_guard(_PyUOpInstruction *this_instr, JitOptContext *ctx, bool exit);
-
 extern PyCodeObject *get_code(_PyUOpInstruction *op);
 
 static int
@@ -72,7 +60,6 @@ dummy_func(void) {
 
     PyCodeObject *co;
     int oparg;
-    JitOptSymbol *flag;
     JitOptSymbol *left;
     JitOptSymbol *right;
     JitOptSymbol *value;
@@ -99,6 +86,10 @@ dummy_func(void) {
             ADD_OP(_NOP, 0, 0);
         }
         value = PyJitRef_StripBorrowInfo(value);
+    }
+
+    op(_MAKE_CELL, (--)) {
+        GETLOCAL(oparg) = sym_new_type(ctx, &PyCell_Type);
     }
 
     op(_COPY_FREE_VARS, (--)) {
@@ -145,18 +136,11 @@ dummy_func(void) {
             ADD_OP(_NOP, 0, 0);
         }
         else {
-            PyTypeObject *probable_type = sym_get_probable_type(owner);
-            if (probable_type != NULL &&
-                probable_type->tp_version_tag == type_version) {
-                // Promote the probable type version to a known one.
-                sym_set_type(owner, probable_type);
+            PyTypeObject *type = sym_get_type(owner);
+            if (type != NULL && type->tp_version_tag == type_version) {
+                sym_set_type(owner, type);
                 sym_set_type_version(owner, type_version);
-                watch_type(probable_type, dependencies);
-            }
-            else {
-                ctx->contradiction = true;
-                ctx->done = true;
-                break;
+                watch_type(type, dependencies);
             }
         }
     }
@@ -237,36 +221,27 @@ dummy_func(void) {
     }
 
     op(_CHECK_ATTR_CLASS, (type_version/2, owner -- owner)) {
-        PyObject *type = sym_get_probable_value(owner);
+        PyObject *type = sym_get_const(ctx, owner);
         if (type != NULL && ((PyTypeObject *)type)->tp_version_tag == type_version) {
-            if (type == sym_get_const(ctx, owner)) {
-                ADD_OP(_NOP, 0, 0);
-            }
-            else {
-                sym_set_const(owner, type);
-                watch_type((PyTypeObject *)type, dependencies);
-            }
+            ADD_OP(_NOP, 0, 0);
         }
     }
 
     op(_GUARD_TYPE_VERSION, (type_version/2, owner -- owner)) {
         assert(type_version);
-        assert(this_instr[-1].opcode == _RECORD_TOS_TYPE || this_instr[-1].opcode == _RECORD_TOS);
         if (sym_matches_type_version(owner, type_version)) {
             ADD_OP(_NOP, 0, 0);
         }
         else {
-            PyTypeObject *probable_type = sym_get_probable_type(owner);
-            if (probable_type != NULL &&
-                probable_type->tp_version_tag == type_version) {
-                sym_set_type(owner, probable_type);
+            PyTypeObject *type = sym_get_type(owner);
+            if (type != NULL && type->tp_version_tag == type_version) {
+                sym_set_type(owner, type);
                 sym_set_type_version(owner, type_version);
-                watch_type(probable_type, dependencies);
+                watch_type(type, dependencies);
             }
             else {
-                ctx->contradiction = true;
-                ctx->done = true;
-                break;
+                // The runtime guard establishes this on its success edge.
+                sym_set_type_version(owner, type_version);
             }
         }
     }
@@ -295,32 +270,7 @@ dummy_func(void) {
         bool rhs_float = sym_matches_type(rhs, &PyFloat_Type);
         bool is_truediv = (oparg == NB_TRUE_DIVIDE
                            || oparg == NB_INPLACE_TRUE_DIVIDE);
-        bool is_remainder = (oparg == NB_REMAINDER
-                             || oparg == NB_INPLACE_REMAINDER);
         int emit_op = _BINARY_OP;
-        // Promote probable-float operands to known floats via speculative
-        // guards. _RECORD_TOS_TYPE / _RECORD_NOS_TYPE in the BINARY_OP macro
-        // record the observed operand type during tracing, which
-        // sym_get_probable_type reads here. Applied only to ops where
-        // narrowing unlocks a meaningful downstream win:
-        //   - NB_TRUE_DIVIDE: enables the specialized float path below.
-        //   - NB_REMAINDER: lets the float result type propagate.
-        // NB_POWER is excluded: speculative guards there regressed
-        // test_power_type_depends_on_input_values (GH-127844).
-        if (is_truediv || is_remainder) {
-            if (!sym_has_type(rhs)
-                    && sym_get_probable_type(rhs) == &PyFloat_Type) {
-                ADD_OP(_GUARD_TOS_FLOAT, 0, 0);
-                sym_set_type(rhs, &PyFloat_Type);
-                rhs_float = true;
-            }
-            if (!sym_has_type(lhs)
-                    && sym_get_probable_type(lhs) == &PyFloat_Type) {
-                ADD_OP(_GUARD_NOS_FLOAT, 0, 0);
-                sym_set_type(lhs, &PyFloat_Type);
-                lhs_float = true;
-            }
-        }
         if (is_truediv && lhs_float && rhs_float) {
             if (PyJitRef_IsUnique(lhs)) {
                 emit_op = _BINARY_OP_TRUEDIV_FLOAT_INPLACE;
@@ -565,17 +515,7 @@ dummy_func(void) {
 
     op(_BINARY_OP_SUBSCR_CHECK_FUNC, (container, unused -- container, unused, getitem)) {
         getitem = sym_new_not_null(ctx);
-        PyTypeObject *tp = sym_get_type(container);
-        if (tp == NULL) {
-            PyObject *c = sym_get_probable_value(container);
-            if (c != NULL) {
-                tp = Py_TYPE(c);
-            }
-        }
-        if (tp != NULL) {
-            PyObject *getitem_o = ((PyHeapTypeObject *)tp)->_spec_cache.getitem;
-            sym_set_recorded_value(getitem, getitem_o);
-        }
+        (void)container;
     }
 
     op(_BINARY_OP_SUBSCR_INIT_CALL, (container, sub, getitem -- new_frame)) {
@@ -586,6 +526,27 @@ dummy_func(void) {
         f->locals[0] = container;
         f->locals[1] = sub;
         new_frame = PyJitRef_WrapInvalid(f);
+    }
+
+    op(_BINARY_OP_SUBSCR_TIER_TWO, (container, sub -- res)) {
+        uint32_t func_version = (uint32_t)(this_instr->operand0 >> 32);
+        if (func_version != 0) {
+            JitOptRef callable = sym_new_unknown(ctx);
+            this_instr->operand1 = (uintptr_t)method_inline_candidate(ctx, callable, func_version, NULL);
+        }
+        (void)container;
+        (void)sub;
+        res = sym_new_not_null(ctx);
+    }
+
+    op(_BINARY_OP_SUBSCR_CHECK_FUNC_INLINE, (func_version/2, container, unused -- container, unused, getitem)) {
+        PyFunctionObject *func = _PyFunction_LookupByVersion(func_version);
+        if (func == NULL) {
+            ctx->contradiction = true;
+            ctx->done = true;
+            break;
+        }
+        getitem = sym_new_const(ctx, (PyObject *)func);
     }
 
     op(_BINARY_OP_SUBSCR_STR_INT, (str_st, sub_st -- res, s, i)) {
@@ -1071,17 +1032,7 @@ dummy_func(void) {
     }
 
     op(_GUARD_LOAD_SUPER_ATTR_METHOD, (global_super_st, class_st, unused -- global_super_st, class_st, unused)) {
-        if (sym_get_const(ctx, global_super_st) == (PyObject *)&PySuper_Type) {
-            PyTypeObject *probable = (PyTypeObject *)sym_get_probable_value(class_st);
-            PyTypeObject *known = (PyTypeObject *)sym_get_const(ctx, class_st);
-            // not known, but has a probable type, promote the probable type
-            if (known == NULL && probable != NULL && PyType_Check(probable)) {
-                ADD_OP(_GUARD_NOS_TYPE_VERSION, 0, probable->tp_version_tag);
-                known = probable;
-            }
-            sym_set_const(class_st, (PyObject *)known);
-        }
-        else {
+        if (sym_get_const(ctx, global_super_st) != (PyObject *)&PySuper_Type) {
             sym_set_const(global_super_st, (PyObject *)&PySuper_Type);
             sym_set_type(class_st, &PyType_Type);
         }
@@ -1138,23 +1089,40 @@ dummy_func(void) {
         new_frame = PyJitRef_WrapInvalid(f);
     }
 
+    op(_LOAD_ATTR_PROPERTY_TIER_TWO, (owner -- attr)) {
+#ifndef Py_GIL_DISABLED
+        PyFunctionObject *func = (PyFunctionObject *)(uintptr_t)this_instr->operand1;
+        if (func != NULL) {
+            JitOptRef callable = sym_new_const(ctx, (PyObject *)func);
+            this_instr->operand1 = (uintptr_t)method_inline_candidate(ctx, callable, 0, NULL);
+        }
+#endif
+        (void)owner;
+        attr = sym_new_not_null(ctx);
+    }
+
+    op(_LOAD_ATTR_GETATTRIBUTE_OVERRIDDEN_TIER_TWO, (owner -- attr)) {
+#ifndef Py_GIL_DISABLED
+        PyFunctionObject *func = (PyFunctionObject *)(uintptr_t)this_instr->operand1;
+        if (func != NULL) {
+            JitOptRef callable = sym_new_const(ctx, (PyObject *)func);
+            this_instr->operand1 = (uintptr_t)method_inline_candidate(ctx, callable, 0, NULL);
+        }
+#endif
+        (void)owner;
+        attr = sym_new_not_null(ctx);
+    }
+
     op(_INIT_CALL_BOUND_METHOD_EXACT_ARGS, (callable, self_or_null, unused[oparg] -- callable, self_or_null, unused[oparg])) {
-        PyObject *bound_method = sym_get_probable_value(callable);
-        if (bound_method != NULL && Py_TYPE(bound_method) == &PyMethod_Type) {
-            PyMethodObject *method = (PyMethodObject *)bound_method;
-            callable = sym_new_not_null(ctx);
-            sym_set_recorded_value(callable, method->im_func);
-            self_or_null = sym_new_not_null(ctx);
-            sym_set_recorded_value(self_or_null, method->im_self);
-        }
-        else {
-            callable = sym_new_not_null(ctx);
-            self_or_null = sym_new_not_null(ctx);
-        }
+        callable = sym_new_not_null(ctx);
+        self_or_null = sym_new_not_null(ctx);
     }
 
     op(_CHECK_FUNCTION_VERSION, (func_version/2, callable, self_or_null, unused[oparg] -- callable, self_or_null, unused[oparg])) {
-        PyObject *func = sym_get_probable_value(callable);
+        PyObject *func = sym_get_const(ctx, callable);
+        if (func == NULL) {
+            func = (PyObject *)_PyFunction_LookupByVersion(func_version);
+        }
         if (func == NULL || !PyFunction_Check(func) || ((PyFunctionObject *)func)->func_version != func_version) {
             ctx->contradiction = true;
             ctx->done = true;
@@ -1166,7 +1134,10 @@ dummy_func(void) {
     }
 
     op(_CHECK_FUNCTION_VERSION_KW, (func_version/2, callable, unused, unused[oparg], unused -- callable, unused, unused[oparg], unused)) {
-        PyObject *func = sym_get_probable_value(callable);
+        PyObject *func = sym_get_const(ctx, callable);
+        if (func == NULL) {
+            func = (PyObject *)_PyFunction_LookupByVersion(func_version);
+        }
         if (func == NULL || !PyFunction_Check(func) || ((PyFunctionObject *)func)->func_version != func_version) {
             ctx->contradiction = true;
             ctx->done = true;
@@ -1185,8 +1156,7 @@ dummy_func(void) {
             uop_buffer_last(&ctx->out_buffer)->operand1 = (uintptr_t)method->im_func;
         }
         else {
-            // Guarding on the bound method, safe to promote.
-            PyObject *bound_method = sym_get_probable_value(callable);
+            PyObject *bound_method = sym_get_const(ctx, callable);
             if (bound_method != NULL && Py_TYPE(bound_method) == &PyMethod_Type) {
                 PyMethodObject *method = (PyMethodObject *)bound_method;
                 PyObject *func = method->im_func;
@@ -1208,8 +1178,7 @@ dummy_func(void) {
             uop_buffer_last(&ctx->out_buffer)->operand1 = (uintptr_t)method->im_func;
         }
         else {
-            // Guarding on the bound method, safe to promote.
-            PyObject *bound_method = sym_get_probable_value(callable);
+            PyObject *bound_method = sym_get_const(ctx, callable);
             if (bound_method != NULL && Py_TYPE(bound_method) == &PyMethod_Type) {
                 PyMethodObject *method = (PyMethodObject *)bound_method;
                 PyObject *func = method->im_func;
@@ -1288,8 +1257,80 @@ dummy_func(void) {
         self_or_null = sym_new_not_null(ctx);
     }
 
+    op(_CALL_TIER_TWO, (callable, self_or_null, args[oparg] -- res)) {
+        (void)self_or_null;
+        (void)args;
+        bool from_feedback;
+        uint32_t func_version = (uint32_t)(this_instr->operand0 >> 32);
+        this_instr->operand1 = (uintptr_t)method_inline_candidate(ctx, callable, func_version, &from_feedback);
+        if (!from_feedback) {
+            this_instr->operand0 = (uint32_t)this_instr->operand0;
+        }
+        res = sym_new_not_null(ctx);
+    }
+
+    op(_CALL_INIT_TIER_TWO, (callable, self_or_null, args[oparg] -- res)) {
+        PyFunctionObject *func = NULL;
+#ifndef Py_GIL_DISABLED
+        uint32_t type_version = (uint32_t)(this_instr->operand0 >> 32);
+        PyTypeObject *type = _PyType_LookupByVersion(type_version);
+        if (type != NULL && PyType_HasFeature(type, Py_TPFLAGS_HEAPTYPE)) {
+            PyObject *init = ((PyHeapTypeObject *)type)->_spec_cache.init;
+            if (init != NULL && PyFunction_Check(init)) {
+                JitOptRef init_ref = sym_new_const(ctx, init);
+                func = method_inline_candidate(ctx, init_ref, 0, NULL);
+                if (func != NULL) {
+                    PyCodeObject *code = (PyCodeObject *)func->func_code;
+                    PyCodeObject *cleanup = (PyCodeObject *)&_Py_InitCleanup;
+                    int locals_needed = cleanup->co_nlocalsplus + code->co_nlocalsplus;
+                    int stack_needed = cleanup->co_stacksize + code->co_stacksize;
+                    bool frames_fit = ctx->curr_frame_depth <= MAX_ABSTRACT_FRAME_DEPTH - 2;
+                    bool locals_fit = locals_needed <= ctx->locals.end - ctx->locals.used;
+                    bool stack_fits = stack_needed <= ctx->stack.end - ctx->stack.used;
+                    if (!frames_fit || !locals_fit || !stack_fits) {
+                        func = NULL;
+                    }
+                }
+            }
+        }
+#endif
+        this_instr->operand1 = (uintptr_t)func;
+        (void)callable;
+        (void)self_or_null;
+        (void)args;
+        res = sym_new_not_null(ctx);
+    }
+
+    op(_CALL_KW_TIER_TWO, (callable, self_or_null, args[oparg], kwnames -- res)) {
+        (void)self_or_null;
+        (void)args;
+        (void)kwnames;
+        bool from_feedback;
+        uint32_t func_version = (uint32_t)(this_instr->operand0 >> 32);
+        this_instr->operand1 = (uintptr_t)method_inline_candidate(ctx, callable, func_version, &from_feedback);
+        if (!from_feedback) {
+            this_instr->operand0 = (uint32_t)this_instr->operand0;
+        }
+        res = sym_new_not_null(ctx);
+    }
+
     op(_PY_FRAME_GENERAL, (callable, self_or_null, args[oparg] -- new_frame)) {
-        new_frame = PyJitRef_WrapInvalid(frame_new_from_symbol(ctx, callable, NULL, 0));
+        JitOptRef *arguments = NULL;
+        int argcount = 0;
+        PyObject *func = sym_get_const(ctx, callable);
+        int has_self = sym_is_not_null(self_or_null);
+        if (func != NULL && (sym_is_null(self_or_null) || has_self)) {
+            assert(PyFunction_Check(func));
+            PyCodeObject *code = (PyCodeObject *)PyFunction_GET_CODE(func);
+            int flags = code->co_flags & (CO_OPTIMIZED | CO_VARARGS | CO_VARKEYWORDS);
+            if (flags == CO_OPTIMIZED && code->co_kwonlyargcount == 0 && code->co_argcount == oparg + has_self) {
+                // The inliner already guards the function, stack space, and recursion.
+                ADD_OP(_INIT_CALL_PY_EXACT_ARGS, oparg, 0);
+                arguments = args - has_self;
+                argcount = code->co_argcount;
+            }
+        }
+        new_frame = PyJitRef_WrapInvalid(frame_new_from_symbol(ctx, callable, arguments, argcount));
     }
 
     op(_PY_FRAME_KW, (callable, self_or_null, args[oparg], kwnames -- new_frame)) {
@@ -1301,38 +1342,45 @@ dummy_func(void) {
     }
 
     op(_CHECK_OBJECT, (type_version/2, callable, self_or_null, unused[oparg] -- callable, self_or_null, unused[oparg])) {
-        PyObject *probable_callable = sym_get_probable_value(callable);
-        assert(probable_callable != NULL);
-        PyObject *const_callable = sym_get_const(ctx, callable);
-        bool is_probable = const_callable == NULL && probable_callable != NULL;
-        PyObject *callable_o = const_callable != NULL ? const_callable : probable_callable;
-        if (sym_is_null(self_or_null) &&
+        PyObject *callable_o = sym_get_const(ctx, callable);
+        bool from_version = false;
+        if (callable_o == NULL) {
+            callable_o = (PyObject *)_PyType_LookupByVersion(type_version);
+            from_version = callable_o != NULL;
+        }
+        if (!sym_is_not_null(self_or_null) &&
             callable_o != NULL &&
             PyType_Check(callable_o) &&
             ((PyTypeObject *)callable_o)->tp_version_tag == type_version) {
-            // Probable types need the guard.
-            if (!is_probable) {
+            if (sym_is_null(self_or_null) && !from_version) {
                 ADD_OP(_NOP, 0, 0);
             }
-            else {
-                // Promote the probable type, as we have
-                // guarded on it.
-                sym_set_const(callable, callable_o);
-            }
-            PyHeapTypeObject *cls = (PyHeapTypeObject *)callable_o;
-            PyObject *init = cls->_spec_cache.init;
-            assert(init != NULL);
-            assert(PyFunction_Check(init));
-            callable = sym_new_const(ctx, init);
+            sym_set_null(self_or_null);
+            callable = sym_new_const(ctx, callable_o);
             watch_type((PyTypeObject *)callable_o, dependencies);
         }
         else {
+            // The cases generator requires every output to be initialized,
+            // even on a contradictory path.
             callable = sym_new_not_null(ctx);
+            ctx->contradiction = true;
+            ctx->done = true;
+            break;
         }
     }
 
     op(_ALLOCATE_OBJECT, (callable, self_or_null, unused[oparg] -- callable, self_or_null, unused[oparg])) {
-        self_or_null = sym_new_not_null(ctx);
+        PyObject *callable_o = sym_get_const(ctx, callable);
+        PyObject *init = NULL;
+        PyTypeObject *type = NULL;
+        if (callable_o != NULL && PyType_Check(callable_o) &&
+            PyType_HasFeature((PyTypeObject *)callable_o, Py_TPFLAGS_HEAPTYPE))
+        {
+            type = (PyTypeObject *)callable_o;
+            init = ((PyHeapTypeObject *)type)->_spec_cache.init;
+        }
+        callable = init != NULL && PyFunction_Check(init) ? sym_new_const(ctx, init) : sym_new_not_null(ctx);
+        self_or_null = type != NULL ? sym_new_type(ctx, type) : sym_new_not_null(ctx);
     }
 
     op(_CREATE_INIT_FRAME, (init, self, args[oparg] -- init_frame)) {
@@ -1356,74 +1404,23 @@ dummy_func(void) {
         DEAD(retval);
         SAVE_STACK();
         ctx->frame->stack_pointer = stack_pointer;
-        assert(this_instr[1].opcode == _RECORD_CODE);
-        PyCodeObject *returning_code = (PyCodeObject *)this_instr[1].operand0;
-        assert(PyCode_Check(returning_code));
-        if (returning_code == NULL) {
+        if (ctx->curr_frame_depth == 1) {
             ctx->done = true;
-            break;
         }
-        if (frame_pop(ctx, returning_code)) {
-            break;
+        else {
+            frame_pop(ctx);
         }
         stack_pointer = ctx->frame->stack_pointer;
-
         RELOAD_STACK();
         res = temp;
-    }
-
-    op(_RETURN_GENERATOR, ( -- res)) {
-        SYNC_SP();
-        ctx->frame->stack_pointer = stack_pointer;
-        assert(this_instr[1].opcode == _RECORD_CODE);
-        PyCodeObject *returning_code = (PyCodeObject *)this_instr[1].operand0;
-        if (returning_code == NULL) {
-            ctx->done = true;
-            break;
-        }
-        assert(PyCode_Check(returning_code));
-        if (frame_pop(ctx, returning_code)) {
-            break;
-        }
-        stack_pointer = ctx->frame->stack_pointer;
-        res = sym_new_unknown(ctx);
-    }
-
-    op(_YIELD_VALUE, (retval -- value)) {
-        JitOptRef temp = retval;
-        DEAD(retval);
-        SAVE_STACK();
-        ctx->frame->stack_pointer = stack_pointer;
-        assert(this_instr[1].opcode == _RECORD_CODE);
-        PyCodeObject *returning_code = (PyCodeObject *)this_instr[1].operand0;
-        if (returning_code == NULL) {
-            ctx->done = true;
-            break;
-        }
-        assert(PyCode_Check(returning_code));
-        if (frame_pop(ctx, returning_code)) {
-            break;
-        }
-        stack_pointer = ctx->frame->stack_pointer;
-        RELOAD_STACK();
-        value = temp;
     }
 
     op(_GET_ITER, (iterable -- iter, index_or_null)) {
         bool is_coro = false;
         bool is_trad = false; // has `tp_iter` slot
-        bool definite = true;
         PyTypeObject *tp = sym_get_type(iterable);
-        if (tp == NULL) {
-            definite = false;
-            tp = sym_get_probable_type(iterable);
-        }
         if (oparg == GET_ITER_YIELD_FROM_NO_CHECK) {
             if (tp == &PyCoro_Type) {
-                if (!definite) {
-                    ADD_OP(_GUARD_TYPE, 0, (uintptr_t)tp);
-                    sym_set_type(iterable, tp);
-                }
                 ADD_OP(_PUSH_NULL, 0, 0);
                 is_coro = true;
             }
@@ -1436,10 +1433,6 @@ dummy_func(void) {
         ) {
             assert(tp != &PyCoro_Type);
             is_trad = true;
-            if (!definite) {
-                ADD_OP(_GUARD_TYPE, 0, (uintptr_t)tp);
-                sym_set_type(iterable, tp);
-            }
             ADD_OP(_GET_ITER_TRAD, 0, 0);
         }
         if (is_coro) {
@@ -1458,61 +1451,27 @@ dummy_func(void) {
     }
 
     op(_FOR_ITER_TIER_TWO, (iter, null_or_index -- iter, null_or_index, next)) {
-        bool definite = true;
         PyTypeObject *type = sym_get_type(iter);
-        if (type == NULL) {
-            type = sym_get_probable_type(iter);
-            definite = false;
-        }
         if (type != NULL && type != &PyGen_Type && type->tp_iternext != NULL
             && !_PyType_HasSlotTpIternext(type)) {
             PyType_Watch(TYPE_WATCHER_ID, (PyObject *)type);
             _Py_BloomFilter_Add(dependencies, type);
-            if (!definite) {
-                sym_set_type(iter, type);
-                assert((this_instr - 1)->opcode == _RECORD_NOS_TYPE);
-                int32_t orig_target = (this_instr - 1)->target;
-                ADD_OP(_GUARD_TYPE_ITER, 0, (uintptr_t)type);
-                uop_buffer_last(&ctx->out_buffer)->target = orig_target;
-            }
             ADD_OP(_ITER_NEXT_INLINE, 0, (uintptr_t)type->tp_iternext);
         }
         next = sym_new_not_null(ctx);
     }
 
     op(_GUARD_ITERATOR, (iterable -- iterable)) {
-        bool definite = true;
         PyTypeObject *tp = sym_get_type(iterable);
-        if (tp == NULL) {
-            definite = false;
-            tp = sym_get_probable_type(iterable);
-        }
         if (tp != NULL && tp->tp_iter == PyObject_SelfIter) {
-            if (definite) {
-                ADD_OP(_NOP, 0, 0);
-            }
-            else {
-                ADD_OP(_GUARD_TYPE, 0, (uintptr_t)tp);
-                sym_set_type(iterable, tp);
-            }
+            ADD_OP(_NOP, 0, 0);
         }
     }
 
     op(_GUARD_ITER_VIRTUAL, (iterable -- iterable)) {
-        bool definite = true;
         PyTypeObject *tp = sym_get_type(iterable);
-        if (tp == NULL) {
-            definite = false;
-            tp = sym_get_probable_type(iterable);
-        }
         if (tp != NULL && tp->_tp_iteritem != NULL) {
-            if (definite) {
-                ADD_OP(_NOP, 0, 0);
-            }
-            else {
-                ADD_OP(_GUARD_TYPE, 0, (uintptr_t)tp);
-                sym_set_type(iterable, tp);
-            }
+            ADD_OP(_NOP, 0, 0);
         }
     }
 
@@ -1539,11 +1498,12 @@ dummy_func(void) {
     }
 
     op(_CHECK_STACK_SPACE, (callable, unused, unused[oparg] -- callable, unused, unused[oparg])) {
-        PyCodeObject *co = sym_get_probable_func_code(callable);
-        if (co == NULL) {
+        PyObject *callable_o = sym_get_const(ctx, callable);
+        if (callable_o == NULL || !PyFunction_Check(callable_o)) {
             ctx->done = true;
             break;
         }
+        PyCodeObject *co = (PyCodeObject *)PyFunction_GET_CODE(callable_o);
         ADD_OP(_CHECK_STACK_SPACE_OPERAND, 0, co->co_framesize);
     }
 
@@ -1577,7 +1537,6 @@ dummy_func(void) {
         if (!CURRENT_FRAME_IS_INIT_SHIM()) {
             ctx->frame->stack_pointer = stack_pointer;
         }
-        ctx->frame->caller = true;
         ctx->frame = (_Py_UOpsAbstractFrame *)PyJitRef_Unwrap(new_frame);
         ctx->curr_frame_depth++;
         stack_pointer = ctx->frame->stack_pointer;
@@ -1892,6 +1851,13 @@ dummy_func(void) {
         callable = sym_new_not_null(ctx);
     }
 
+    op(_CALL_METHOD_DESCRIPTOR_FAST_WITH_KEYWORDS_INLINE, (callable, self_st, args[oparg], cfunc/4 -- callable, self_st, args[oparg])) {
+        (void)self_st;
+        (void)args;
+        (void)cfunc;
+        callable = sym_new_not_null(ctx);
+    }
+
     op(_CALL_METHOD_DESCRIPTOR_FAST, (callable, self_or_null, args[oparg] -- callable, self_or_null, args[oparg])) {
         PyObject *callable_o = sym_get_const(ctx, callable);
         if (callable_o && Py_IS_TYPE(callable_o, &PyMethodDescr_Type)
@@ -1900,6 +1866,13 @@ dummy_func(void) {
             PyCFunction cfunc = method->d_method->ml_meth;
             ADD_OP(_CALL_METHOD_DESCRIPTOR_FAST_INLINE, oparg, (uintptr_t)cfunc);
         }
+        callable = sym_new_not_null(ctx);
+    }
+
+    op(_CALL_METHOD_DESCRIPTOR_FAST_INLINE, (callable, self_st, args[oparg], cfunc/4 -- callable, self_st, args[oparg])) {
+        (void)self_st;
+        (void)args;
+        (void)cfunc;
         callable = sym_new_not_null(ctx);
     }
 
@@ -1962,71 +1935,6 @@ dummy_func(void) {
         vs2 = value2_st;
     }
 
-    op(_GUARD_IS_TRUE_POP, (flag -- )) {
-        sym_apply_predicate_narrowing(ctx, flag, true);
-
-        if (sym_is_const(ctx, flag)) {
-            PyObject *value = sym_get_const(ctx, flag);
-            assert(value != NULL);
-            eliminate_pop_guard(this_instr, ctx, value != Py_True);
-        }
-        else {
-            int bit = get_test_bit_for_bools();
-            if (bit) {
-                REPLACE_OP(this_instr,
-                    test_bit_set_in_true(bit) ?
-                    _GUARD_BIT_IS_SET_POP :
-                    _GUARD_BIT_IS_UNSET_POP, bit, 0);
-            }
-        }
-        sym_set_const(flag, Py_True);
-    }
-
-    op(_GUARD_IS_FALSE_POP, (flag -- )) {
-        sym_apply_predicate_narrowing(ctx, flag, false);
-
-        if (sym_is_const(ctx, flag)) {
-            PyObject *value = sym_get_const(ctx, flag);
-            assert(value != NULL);
-            eliminate_pop_guard(this_instr, ctx, value != Py_False);
-        }
-        else {
-            int bit = get_test_bit_for_bools();
-            if (bit) {
-                REPLACE_OP(this_instr,
-                    test_bit_set_in_true(bit) ?
-                    _GUARD_BIT_IS_UNSET_POP :
-                    _GUARD_BIT_IS_SET_POP, bit, 0);
-            }
-        }
-        sym_set_const(flag, Py_False);
-    }
-
-    op(_GUARD_IS_NONE_POP, (val -- )) {
-        if (sym_is_const(ctx, val)) {
-            PyObject *value = sym_get_const(ctx, val);
-            assert(value != NULL);
-            eliminate_pop_guard(this_instr, ctx, !Py_IsNone(value));
-        }
-        else if (sym_has_type(val)) {
-            assert(!sym_matches_type(val, &_PyNone_Type));
-            eliminate_pop_guard(this_instr, ctx, true);
-        }
-        sym_set_const(val, Py_None);
-    }
-
-    op(_GUARD_IS_NOT_NONE_POP, (val -- )) {
-        if (sym_is_const(ctx, val)) {
-            PyObject *value = sym_get_const(ctx, val);
-            assert(value != NULL);
-            eliminate_pop_guard(this_instr, ctx, Py_IsNone(value));
-        }
-        else if (sym_has_type(val)) {
-            assert(!sym_matches_type(val, &_PyNone_Type));
-            eliminate_pop_guard(this_instr, ctx, false);
-        }
-    }
-
     op(_CHECK_PEP_523, (--)) {
         /* Setting the eval frame function invalidates
         * all executors, so no need to check dynamically */
@@ -2042,15 +1950,13 @@ dummy_func(void) {
 
     op(_LOAD_SPECIAL, (method_and_self[2] -- method_and_self[2])) {
         bool optimized = false;
-        PyTypeObject *type = sym_get_probable_type(method_and_self[1]);
+        PyTypeObject *type = sym_get_type(method_and_self[1]);
         if (type != NULL) {
             PyObject *name = _Py_SpecialMethods[oparg].name;
             PyObject *descr = _PyType_Lookup(type, name);
             if (descr != NULL && (Py_TYPE(descr)->tp_flags & Py_TPFLAGS_METHOD_DESCRIPTOR)) {
-                /* LOAD_SPECIAL expands to _RECORD_TOS_TYPE + _INSERT_NULL +
-                 * _LOAD_SPECIAL. Insert _GUARD_TYPE_VERSION before the
-                 * already-emitted _INSERT_NULL so deopt sees the original
-                 * stack shape.*/
+                // Insert _GUARD_TYPE_VERSION before the already-emitted
+                // _INSERT_NULL so deopt sees the original stack shape.
                 _PyUOpInstruction *insert_null = uop_buffer_last(&ctx->out_buffer);
                 assert(insert_null->opcode == _INSERT_NULL);
                 assert(insert_null->target == this_instr->target);
@@ -2073,12 +1979,8 @@ dummy_func(void) {
         }
     }
 
-    op(_JUMP_TO_TOP, (--)) {
-        ctx->done = true;
-    }
-
-    op(_EXIT_TRACE, (exit_p/4 --)) {
-        (void)exit_p;
+    op(_EXIT, (offset/2 --)) {
+        (void)offset;
         ctx->done = true;
     }
 
@@ -2205,20 +2107,9 @@ dummy_func(void) {
 
     op(_GUARD_NOS_DICT_SUBSCRIPT, (nos, unused -- nos, unused)) {
         PyTypeObject *tp = sym_get_type(nos);
-        bool definite = true;
-        if (!tp) {
-            tp = sym_get_probable_type(nos);
-            definite = false;
-        }
         if (tp && tp->tp_as_mapping &&
             tp->tp_as_mapping->mp_subscript == _PyDict_Subscript) {
-            if (definite) {
-                ADD_OP(_NOP, 0, 0);
-            }
-            else {
-                ADD_OP(_GUARD_TYPE, 0, (uintptr_t)tp);
-                sym_set_type(nos, tp);
-            }
+            ADD_OP(_NOP, 0, 0);
             PyType_Watch(TYPE_WATCHER_ID, (PyObject *)tp);
             _Py_BloomFilter_Add(dependencies, tp);
         }
@@ -2226,20 +2117,9 @@ dummy_func(void) {
 
     op(_GUARD_NOS_DICT_STORE_SUBSCRIPT, (unused, nos, unused -- unused, nos, unused)) {
         PyTypeObject *tp = sym_get_type(nos);
-        bool definite = true;
-        if (!tp) {
-            tp = sym_get_probable_type(nos);
-            definite = false;
-        }
         if (tp && tp->tp_as_mapping &&
             tp->tp_as_mapping->mp_ass_subscript == _PyDict_StoreSubscript) {
-            if (definite) {
-                ADD_OP(_NOP, 0, 0);
-            }
-            else {
-                ADD_OP(_GUARD_TYPE, 0, (uintptr_t)tp);
-                sym_set_type(nos, tp);
-            }
+            ADD_OP(_NOP, 0, 0);
             PyType_Watch(TYPE_WATCHER_ID, (PyObject *)tp);
             _Py_BloomFilter_Add(dependencies, tp);
         }
@@ -2249,16 +2129,6 @@ dummy_func(void) {
         PyTypeObject *tp = sym_get_type(tos);
         if (tp == &PyDict_Type || tp == &PyFrozenDict_Type) {
             ADD_OP(_NOP, 0, 0);
-        }
-        else {
-            // Narrowing the guard based on the probable type.
-            tp = sym_get_probable_type(tos);
-            if (tp == &PyDict_Type) {
-                ADD_OP(_GUARD_TOS_DICT, 0, 0);
-            }
-            else if (tp == &PyFrozenDict_Type) {
-                ADD_OP(_GUARD_TOS_FROZENDICT, 0, 0);
-            }
         }
     }
 
@@ -2284,16 +2154,6 @@ dummy_func(void) {
         PyTypeObject *tp = sym_get_type(tos);
         if (tp == &PySet_Type || tp == &PyFrozenSet_Type) {
             ADD_OP(_NOP, 0, 0);
-        }
-        else {
-            // Narrowing the guard based on the probable type.
-            tp = sym_get_probable_type(tos);
-            if (tp == &PySet_Type) {
-                ADD_OP(_GUARD_TOS_SET, 0, 0);
-            }
-            else if (tp == &PyFrozenSet_Type) {
-                ADD_OP(_GUARD_TOS_FROZENSET, 0, 0);
-            }
         }
     }
 
@@ -2544,6 +2404,7 @@ dummy_func(void) {
     op(_LOAD_GLOBAL_MODULE, (version/1, unused/1, index/1 -- res)) {
         (void)index;
         PyObject *cnst = NULL;
+        bool emitted_guard = false;
         if (ctx->frame->func != NULL) {
             PyObject *globals = ctx->frame->func->func_globals;
             if (incorrect_keys(globals, version)) {
@@ -2559,8 +2420,16 @@ dummy_func(void) {
                     _Py_BloomFilter_Add(dependencies, globals);
                     ctx->frame->globals_watched = true;
                 }
-                if (ctx->frame->globals_checked_version != version && this_instr[-1].opcode == _NOP) {
-                    REPLACE_OP(uop_buffer_last(&ctx->out_buffer), _GUARD_GLOBALS_VERSION, 0, version);
+                if (ctx->frame->globals_checked_version != version) {
+                    bool can_replace_previous = ctx->out_buffer.next > ctx->out_buffer.start &&
+                                                uop_buffer_last(&ctx->out_buffer)->opcode == _NOP;
+                    if (can_replace_previous) {
+                        REPLACE_OP(uop_buffer_last(&ctx->out_buffer), _GUARD_GLOBALS_VERSION, 0, version);
+                    }
+                    else {
+                        ADD_OP(_GUARD_GLOBALS_VERSION, 0, version);
+                        emitted_guard = true;
+                    }
                     ctx->frame->globals_checked_version = version;
                 }
                 if (ctx->frame->globals_checked_version == version) {
@@ -2578,6 +2447,9 @@ dummy_func(void) {
             else {
                 res = sym_new_const(ctx, cnst);
             }
+        }
+        if (emitted_guard) {
+            ADD_OP(this_instr->opcode, this_instr->oparg, this_instr->operand0);
         }
     }
 
@@ -2602,124 +2474,6 @@ dummy_func(void) {
     op(_DICT_UPDATE, (dict, unused[oparg - 1], update -- dict, unused[oparg - 1], upd)) {
         (void)dict;
         upd = update;
-    }
-
-    op(_RECORD_TOS, (tos -- tos)) {
-        sym_set_recorded_value(tos, (PyObject *)this_instr->operand0);
-    }
-
-    op(_RECORD_TOS_TYPE, (tos -- tos)) {
-        PyTypeObject *tp = (PyTypeObject *)this_instr->operand0;
-        sym_set_recorded_type(tos, tp);
-    }
-
-    op(_RECORD_NOS, (nos, tos -- nos, tos)) {
-        sym_set_recorded_value(nos, (PyObject *)this_instr->operand0);
-    }
-
-    op(_RECORD_NOS_TYPE, (nos, tos -- nos, tos)) {
-        PyTypeObject *tp = (PyTypeObject *)this_instr->operand0;
-        sym_set_recorded_type(nos, tp);
-    }
-
-    op(_RECORD_4OS, (value, _3os, nos, tos -- value, _3os, nos, tos)) {
-        sym_set_recorded_value(value, (PyObject *)this_instr->operand0);
-    }
-
-    op(_RECORD_CALLABLE, (func, self, args[oparg] -- func, self, args[oparg])) {
-        sym_set_recorded_value(func, (PyObject *)this_instr->operand0);
-    }
-
-    op(_RECORD_CALLABLE_KW, (func, self, args[oparg], kwnames -- func, self, args[oparg], kwnames)) {
-        sym_set_recorded_value(func, (PyObject *)this_instr->operand0);
-    }
-
-    op(_RECORD_BOUND_METHOD, (callable, self, args[oparg] -- callable, self, args[oparg])) {
-        sym_set_recorded_value(callable, (PyObject *)this_instr->operand0);
-    }
-
-    op(_RECORD_NOS_GEN_FUNC, (nos, tos -- nos, tos)) {
-        PyFunctionObject *func = (PyFunctionObject *)this_instr->operand0;
-        assert(func == NULL || PyFunction_Check(func));
-        sym_set_recorded_gen_func(nos, func);
-    }
-
-    op(_RECORD_3OS_GEN_FUNC, (gen, nos, tos -- gen, nos, tos)) {
-        PyFunctionObject *func = (PyFunctionObject *)this_instr->operand0;
-        assert(func == NULL || PyFunction_Check(func));
-        sym_set_recorded_gen_func(gen, func);
-    }
-
-    op(_GUARD_CODE_VERSION__PUSH_FRAME, (version/2 -- )) {
-        PyCodeObject *co = get_current_code_object(ctx);
-        if (co->co_version == version) {
-            _Py_BloomFilter_Add(dependencies, co);
-            // Functions derive their version from code objects.
-            PyFunctionObject *func = (PyFunctionObject *)sym_get_const(ctx, ctx->frame->callable);
-            if (func != NULL && func->func_version == version) {
-                REPLACE_OP(this_instr, _NOP, 0, 0);
-            }
-        }
-        else {
-            ctx->done = true;
-        }
-    }
-
-    op(_GUARD_CODE_VERSION_RETURN_VALUE, (version/2 -- )) {
-        (void)version;
-        if (ctx->frame->caller) {
-            REPLACE_OP(this_instr, _NOP, 0, 0);
-        }
-    }
-
-    op(_GUARD_CODE_VERSION_YIELD_VALUE, (version/2 -- )) {
-        (void)version;
-        if (ctx->frame->caller) {
-            REPLACE_OP(this_instr, _NOP, 0, 0);
-        }
-    }
-
-    op(_GUARD_CODE_VERSION_RETURN_GENERATOR, (version/2 -- )) {
-        (void)version;
-        if (ctx->frame->caller) {
-            REPLACE_OP(this_instr, _NOP, 0, 0);
-        }
-    }
-
-    op(_GUARD_IP__PUSH_FRAME, (ip/4 --)) {
-        (void)ip;
-        stack_pointer = sym_set_stack_depth((int)this_instr->operand1, stack_pointer);
-        PyFunctionObject *func = (PyFunctionObject *)sym_get_const(ctx, ctx->frame->callable);
-        if (func != NULL && func->func_version != 0 &&
-            // We can remove this guard for simple function call targets.
-            (((PyCodeObject *)ctx->frame->func->func_code)->co_flags &
-                (CO_GENERATOR | CO_COROUTINE | CO_ASYNC_GENERATOR)) == 0) {
-            REPLACE_OP(this_instr, _NOP, 0, 0);
-        }
-    }
-
-    op(_GUARD_IP_YIELD_VALUE, (ip/4 --)) {
-        (void)ip;
-        if (ctx->frame->caller) {
-            REPLACE_OP(this_instr, _NOP, 0, 0);
-        }
-        stack_pointer = sym_set_stack_depth((int)this_instr->operand1, stack_pointer);
-    }
-
-    op(_GUARD_IP_RETURN_VALUE, (ip/4 --)) {
-        (void)ip;
-        if (ctx->frame->caller) {
-            REPLACE_OP(this_instr, _NOP, 0, 0);
-        }
-        stack_pointer = sym_set_stack_depth((int)this_instr->operand1, stack_pointer);
-    }
-
-    op(_GUARD_IP_RETURN_GENERATOR, (ip/4 --)) {
-        (void)ip;
-        if (ctx->frame->caller) {
-            REPLACE_OP(this_instr, _NOP, 0, 0);
-        }
-        stack_pointer = sym_set_stack_depth((int)this_instr->operand1, stack_pointer);
     }
 
     op(_GUARD_TOS_NOT_NULL, (null_or_index -- null_or_index)) {

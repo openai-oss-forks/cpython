@@ -3,7 +3,7 @@
 /*
  * This file contains the support code for CPython's uops optimizer.
  * It also performs some simple optimizations.
- * It performs a traditional data-flow analysis[1] over the trace of uops.
+ * It performs a traditional data-flow analysis[1] over the method's uops.
  * Using the information gained, it chooses to emit, or skip certain instructions
  * if possible.
  *
@@ -19,7 +19,6 @@
 #include "pycore_opcode_utils.h"
 #include "pycore_pystate.h"       // _PyInterpreterState_GET()
 #include "pycore_pyatomic_ft_wrappers.h" // FT_ATOMIC_*
-#include "pycore_tstate.h"        // _PyThreadStateImpl
 #include "pycore_uop_metadata.h"
 #include "pycore_long.h"
 #include "pycore_interpframe.h"  // _PyFrame_GetCode
@@ -161,9 +160,7 @@ static int
 _setup_optimizer_watchers(void *Py_UNUSED(arg))
 {
     PyInterpreterState *interp = _PyInterpreterState_GET();
-    FT_ATOMIC_STORE_PTR_RELEASE(
-        interp->dict_state.watchers[GLOBALS_WATCHER_ID],
-        globals_watcher_callback);
+    FT_ATOMIC_STORE_PTR_RELEASE(interp->dict_state.watchers[GLOBALS_WATCHER_ID], globals_watcher_callback);
     interp->type_watchers[TYPE_WATCHER_ID] = type_watcher_callback;
     return 0;
 }
@@ -222,18 +219,6 @@ incorrect_keys(PyObject *obj, uint32_t version)
 #define STACK_LEVEL()     ((int)(stack_pointer - ctx->frame->stack))
 #define STACK_SIZE()      ((int)(ctx->frame->stack_len))
 
-static inline int
-is_terminator_uop(const _PyUOpInstruction *uop)
-{
-    int opcode = uop->opcode;
-    return (
-        opcode == _EXIT_TRACE ||
-        opcode == _JUMP_TO_TOP ||
-        opcode == _DYNAMIC_EXIT ||
-        opcode == _DEOPT
-    );
-}
-
 #define CURRENT_FRAME_IS_INIT_SHIM() (ctx->frame->code == ((PyCodeObject *)&_Py_InitCleanup))
 
 #define GETLOCAL(idx)          ((ctx->frame->locals[idx]))
@@ -250,6 +235,10 @@ add_op(JitOptContext *ctx, _PyUOpInstruction *this_instr,
        uint16_t opcode, uint16_t oparg, uintptr_t operand0)
 {
     _PyUOpInstruction *out = ctx->out_buffer.next;
+    if (out == ctx->out_buffer.end) {
+        ctx->out_of_space = true;
+        return;
+    }
     assert(out < ctx->out_buffer.end);
     out->opcode = (opcode);
     out->format = this_instr->format;
@@ -257,9 +246,6 @@ add_op(JitOptContext *ctx, _PyUOpInstruction *this_instr,
     out->target = this_instr->target;
     out->operand0 = (operand0);
     out->operand1 = this_instr->operand1;
-#ifdef Py_STATS
-    out->fitness = this_instr->fitness;
-#endif
     ctx->out_buffer.next++;
 }
 
@@ -279,7 +265,6 @@ add_op(JitOptContext *ctx, _PyUOpInstruction *this_instr,
 #define sym_new_null _Py_uop_sym_new_null
 #define sym_has_type _Py_uop_sym_has_type
 #define sym_get_type _Py_uop_sym_get_type
-#define sym_get_probable_type _Py_uop_sym_get_probable_type
 #define sym_matches_type _Py_uop_sym_matches_type
 #define sym_matches_type_version _Py_uop_sym_matches_type_version
 #define sym_get_type_version _Py_uop_sym_get_type_version
@@ -303,13 +288,6 @@ add_op(JitOptContext *ctx, _PyUOpInstruction *this_instr,
 #define sym_new_truthiness _Py_uop_sym_new_truthiness
 #define sym_new_predicate _Py_uop_sym_new_predicate
 #define sym_apply_predicate_narrowing _Py_uop_sym_apply_predicate_narrowing
-#define sym_set_recorded_type(SYM, TYPE) _Py_uop_sym_set_recorded_type(ctx, SYM, TYPE)
-#define sym_set_recorded_value(SYM, VAL) _Py_uop_sym_set_recorded_value(ctx, SYM, VAL)
-#define sym_set_recorded_gen_func(SYM, VAL) _Py_uop_sym_set_recorded_gen_func(ctx, SYM, VAL)
-#define sym_get_probable_func_code _Py_uop_sym_get_probable_func_code
-#define sym_get_probable_value _Py_uop_sym_get_probable_value
-#define sym_set_stack_depth(DEPTH, SP) _Py_uop_sym_set_stack_depth(ctx, DEPTH, SP)
-
 /* Comparison oparg masks */
 #define COMPARE_LT_MASK 2
 #define COMPARE_GT_MASK 4
@@ -390,16 +368,6 @@ optimize_dict_known_hash(
         Py_hash_t hash = PyObject_Hash(sub);
         ADD_OP(opcode, 0, hash);
         watch_type(Py_TYPE(sub), dependencies);
-    }
-}
-
-static void
-eliminate_pop_guard(_PyUOpInstruction *this_instr, JitOptContext *ctx, bool exit)
-{
-    ADD_OP(_POP_TOP, 0, 0);
-    if (exit) {
-        REPLACE_OP((this_instr+1), _EXIT_TRACE, 0, 0);
-        this_instr[1].target = this_instr->target;
     }
 }
 
@@ -512,34 +480,6 @@ get_co_name(JitOptContext *ctx, int index)
     return PyTuple_GET_ITEM(get_current_code_object(ctx)->co_names, index);
 }
 
-static int
-get_test_bit_for_bools(void) {
-#ifdef Py_STACKREF_DEBUG
-    uintptr_t false_bits = _Py_STACKREF_FALSE_INDEX;
-    uintptr_t true_bits = _Py_STACKREF_TRUE_INDEX;
-#else
-    uintptr_t false_bits = (uintptr_t)&_Py_FalseStruct;
-    uintptr_t true_bits = (uintptr_t)&_Py_TrueStruct;
-#endif
-    for (int i = 4; i < 8; i++) {
-        if ((true_bits ^ false_bits) & (uintptr_t)(1 << i)) {
-            return i;
-        }
-    }
-    return 0;
-}
-
-static int
-test_bit_set_in_true(int bit) {
-#ifdef Py_STACKREF_DEBUG
-    uintptr_t true_bits = _Py_STACKREF_TRUE_INDEX;
-#else
-    uintptr_t true_bits = (uintptr_t)&_Py_TrueStruct;
-#endif
-    assert((true_bits ^ ((uintptr_t)&_Py_FalseStruct)) & (uintptr_t)(1 << bit));
-    return true_bits & (uintptr_t)(1 << bit);
-}
-
 #ifdef Py_DEBUG
 void
 _Py_opt_assert_within_stack_bounds(
@@ -570,261 +510,753 @@ _Py_opt_assert_within_stack_bounds(
 #define ASSERT_WITHIN_STACK_BOUNDS(F, L) (void)0
 #endif
 
-/* >0 (length) for success, 0 for not ready, clears all possible errors. */
-static int
-optimize_uops(
-    _PyThreadStateImpl *tstate,
-    _PyUOpInstruction *trace,
-    int trace_len,
-    int curr_stacklen,
-    _PyUOpInstruction *output,
-    _PyBloomFilter *dependencies
-)
+typedef struct {
+    PyCodeObject *code;
+    PyFunctionObject *func;
+    bool globals_watched;
+    uint32_t globals_checked_version;
+    bool is_c_recursion_checked;
+    int stack_height;
+    int value_offset;
+} UOpFrameState;
+
+typedef struct {
+    bool pending;
+    bool builtins_watched;
+    int frame_count;
+    int value_count;
+    UOpFrameState *frames;
+    JitOptRef *values;
+} UOpBlockState;
+
+typedef struct {
+    UOpBlockState *states;
+    const uint8_t *block_starts;
+    int *worklist;
+    int length;
+    int count;
+} MethodAnalysis;
+
+static void
+snapshot_clear(JitOptRef ref)
 {
-    assert(!PyErr_Occurred());
-    assert(tstate->jit_tracer_state != NULL);
-    PyFunctionObject *func = tstate->jit_tracer_state->initial_state.func;
+    JitOptSymbol *snapshot = PyJitRef_Unwrap(ref);
+    if (snapshot->tag == JIT_SYM_KNOWN_VALUE_TAG) {
+        Py_CLEAR(snapshot->value.value);
+    }
+    snapshot->tag = JIT_SYM_UNKNOWN_TAG;
+}
 
-    JitOptContext *ctx = &tstate->jit_tracer_state->opt_context;
-    uint32_t opcode = UINT16_MAX;
+static void
+snapshot_assign(JitOptRef *dst_ptr, JitOptRef src)
+{
+    JitOptRef dst = *dst_ptr;
+    JitOptSymbol *dst_symbol = PyJitRef_Unwrap(dst);
+    JitOptSymbol *src_symbol = PyJitRef_Unwrap(src);
+    PyObject *value = src_symbol->tag == JIT_SYM_KNOWN_VALUE_TAG ? src_symbol->value.value : NULL;
+    Py_XINCREF(value);
+    snapshot_clear(dst);
+    memcpy(dst_symbol, src_symbol, sizeof(*dst_symbol));
+    dst_ptr->bits = REF_CLEAR_TAG(dst.bits) | REF_GET_TAG(src.bits);
+}
 
-    uop_buffer_init(&ctx->out_buffer, output, UOP_MAX_TRACE_LENGTH);
-
-    // Make sure that watchers are set up
-    PyInterpreterState *interp = _PyInterpreterState_GET();
-    _PyOnceFlag_CallOnce(&interp->dict_state.watcher_setup_once,
-                         _setup_optimizer_watchers, NULL);
-
-    _Py_uop_abstractcontext_init(ctx, dependencies);
-    _Py_UOpsAbstractFrame *frame = _Py_uop_frame_new(ctx, (PyCodeObject *)func->func_code, NULL, 0);
-    if (frame == NULL) {
+static int
+snapshot_from_symbol(JitOptRef *snapshot, JitOptRef symbol)
+{
+    if (PyJitRef_IsNull(symbol) || sym_is_bottom(symbol) ||
+        REF_GET_TAG(symbol.bits) == REF_IS_INVALID)
+    {
         return 0;
     }
-    frame->func = func;
-    ctx->curr_frame_depth++;
-    ctx->frame = frame;
-    _Py_uop_sym_set_stack_depth(ctx, curr_stacklen, frame->stack_pointer);
+    switch (PyJitRef_Unwrap(symbol)->tag) {
+        case JIT_SYM_TUPLE_TAG:
+        case JIT_SYM_TRUTHINESS_TAG:
+        case JIT_SYM_PREDICATE_TAG: {
+            // Arena-local relationships cannot cross blocks, but types can.
+            PyTypeObject *type = sym_get_type(symbol);
+            snapshot_clear(*snapshot);
+            JitOptSymbol *saved = PyJitRef_Unwrap(*snapshot);
+            saved->tag = JIT_SYM_KNOWN_CLASS_TAG;
+            saved->cls.type = type;
+            saved->cls.version = 0;
+            snapshot->bits = REF_CLEAR_TAG(snapshot->bits) | REF_GET_TAG(symbol.bits);
+            return 1;
+        }
+        default:
+            snapshot_assign(snapshot, symbol);
+            return 1;
+    }
+}
 
-    _PyUOpInstruction *this_instr = NULL;
+static bool
+snapshot_equal(JitOptRef left, JitOptRef right)
+{
+    if (REF_GET_TAG(left.bits) != REF_GET_TAG(right.bits)) {
+        return false;
+    }
+    JitOptSymbol *a = PyJitRef_Unwrap(left);
+    JitOptSymbol *b = PyJitRef_Unwrap(right);
+    if (a->tag != b->tag) {
+        return false;
+    }
+    switch (a->tag) {
+        case JIT_SYM_UNKNOWN_TAG:
+        case JIT_SYM_NULL_TAG:
+        case JIT_SYM_NON_NULL_TAG:
+        case JIT_SYM_COMPACT_INT:
+            return true;
+        case JIT_SYM_TYPE_VERSION_TAG:
+            return a->version.version == b->version.version;
+        case JIT_SYM_KNOWN_CLASS_TAG:
+            return a->cls.type == b->cls.type && a->cls.version == b->cls.version;
+        case JIT_SYM_KNOWN_VALUE_TAG:
+            return a->value.value == b->value.value;
+        case JIT_SYM_BOTTOM_TAG:
+        case JIT_SYM_TUPLE_TAG:
+        case JIT_SYM_TRUTHINESS_TAG:
+        case JIT_SYM_PREDICATE_TAG:
+            Py_UNREACHABLE();
+    }
+    Py_UNREACHABLE();
+}
+
+static int
+snapshot_join(JitOptRef *dst_ptr, JitOptRef src, bool *changed)
+{
+    uintptr_t dst_tag = REF_GET_TAG(dst_ptr->bits);
+    uintptr_t src_tag = REF_GET_TAG(src.bits);
+    if (dst_tag == REF_IS_INVALID || src_tag == REF_IS_INVALID) {
+        return 0;
+    }
+    if (dst_tag != src_tag) {
+        dst_tag = 0;
+        dst_ptr->bits = REF_CLEAR_TAG(dst_ptr->bits);
+        src.bits = REF_CLEAR_TAG(src.bits);
+        *changed = true;
+    }
+    if (snapshot_equal(*dst_ptr, src)) {
+        return 1;
+    }
+    PyTypeObject *dst_type = sym_get_type(*dst_ptr);
+    PyTypeObject *src_type = sym_get_type(src);
+    unsigned int dst_version = sym_get_type_version(*dst_ptr);
+    unsigned int src_version = sym_get_type_version(src);
+    JitOptSymbol result = { .tag = JIT_SYM_UNKNOWN_TAG };
+    JitOptRef result_ref = {
+        .bits = (uintptr_t)&result | dst_tag,
+    };
+    if (sym_is_not_null(*dst_ptr) && sym_is_not_null(src)) {
+        if (sym_is_compact_int(*dst_ptr) && sym_is_compact_int(src)) {
+            result.tag = JIT_SYM_COMPACT_INT;
+        }
+        else if (dst_type != NULL && dst_type == src_type) {
+            result.tag = JIT_SYM_KNOWN_CLASS_TAG;
+            result.cls.type = dst_type;
+            result.cls.version = dst_version != 0 && dst_version == src_version ? dst_version : 0;
+        }
+        else if (dst_version != 0 && dst_version == src_version) {
+            result.tag = JIT_SYM_TYPE_VERSION_TAG;
+            result.version.version = dst_version;
+        }
+        else {
+            result.tag = JIT_SYM_NON_NULL_TAG;
+        }
+    }
+    if (!snapshot_equal(*dst_ptr, result_ref)) {
+        snapshot_assign(dst_ptr, result_ref);
+        *changed = true;
+    }
+    return 1;
+}
+
+static int
+block_state_allocate(UOpBlockState *state, int frame_count, int value_count)
+{
+    assert(state->frames == NULL);
+    size_t frames_size = (size_t)frame_count * sizeof(UOpFrameState);
+    size_t refs_size = (size_t)value_count * sizeof(JitOptRef);
+    size_t symbols_size = (size_t)value_count * sizeof(JitOptSymbol);
+    // `frames` owns one allocation containing the frame metadata, references,
+    // and their backing symbols, in that order.
+    state->frames = PyMem_Calloc(1, frames_size + refs_size + symbols_size);
+    if (state->frames == NULL) {
+        PyErr_NoMemory();
+        return -1;
+    }
+    state->values = (JitOptRef *)((char *)state->frames + frames_size);
+    JitOptSymbol *symbols = (JitOptSymbol *)((char *)state->values + refs_size);
+    for (int i = 0; i < value_count; i++) {
+        symbols[i].tag = JIT_SYM_UNKNOWN_TAG;
+        state->values[i] = PyJitRef_Wrap(&symbols[i]);
+    }
+    return 1;
+}
+
+// Return 1 after merging, 0 if the incoming state cannot be represented at
+// this block, or -1 on allocation failure.
+static int
+block_state_merge(UOpBlockState *state, JitOptContext *ctx, bool *changed)
+{
+    int value_count = 0;
+    for (int depth = 0; depth < ctx->curr_frame_depth; depth++) {
+        _Py_UOpsAbstractFrame *frame = &ctx->frames[depth];
+        int stack_height = (int)(frame->stack_pointer - frame->stack);
+        if (stack_height < 0 || stack_height > frame->code->co_stacksize) {
+            return 0;
+        }
+        value_count += frame->code->co_nlocalsplus + stack_height + 1;
+    }
+    if (state->frames == NULL) {
+        int status = block_state_allocate(state, ctx->curr_frame_depth, value_count);
+        if (status <= 0) {
+            return status;
+        }
+        state->frame_count = ctx->curr_frame_depth;
+        state->value_count = value_count;
+        state->builtins_watched = ctx->builtins_watched;
+        int value_offset = 0;
+        for (int depth = 0; depth < state->frame_count; depth++) {
+            _Py_UOpsAbstractFrame *frame = &ctx->frames[depth];
+            UOpFrameState *saved = &state->frames[depth];
+            int locals_len = frame->code->co_nlocalsplus;
+            int stack_height = (int)(frame->stack_pointer - frame->stack);
+            *saved = (UOpFrameState){
+                .code = frame->code,
+                .func = frame->func,
+                .globals_watched = frame->globals_watched,
+                .globals_checked_version = frame->globals_checked_version,
+                .is_c_recursion_checked = frame->is_c_recursion_checked,
+                .stack_height = stack_height,
+                .value_offset = value_offset,
+            };
+            int count = locals_len + stack_height + 1;
+            for (int i = 0; i < count; i++) {
+                JitOptRef symbol;
+                if (i < locals_len) {
+                    symbol = frame->locals[i];
+                }
+                else if (i < locals_len + stack_height) {
+                    symbol = frame->stack[i - locals_len];
+                }
+                else {
+                    symbol = frame->callable;
+                }
+                if (!snapshot_from_symbol(&state->values[value_offset + i], symbol)) {
+                    return 0;
+                }
+            }
+            value_offset += count;
+        }
+        *changed = true;
+        return 1;
+    }
+    if (state->frame_count != ctx->curr_frame_depth ||
+        state->value_count != value_count)
+    {
+        return 0;
+    }
+    bool builtins_watched = state->builtins_watched && ctx->builtins_watched;
+    if (state->builtins_watched != builtins_watched) {
+        state->builtins_watched = builtins_watched;
+        *changed = true;
+    }
+    for (int depth = 0; depth < state->frame_count; depth++) {
+        _Py_UOpsAbstractFrame *frame = &ctx->frames[depth];
+        UOpFrameState *saved = &state->frames[depth];
+        int stack_height = (int)(frame->stack_pointer - frame->stack);
+        if (saved->code != frame->code || saved->func != frame->func ||
+            saved->stack_height != stack_height)
+        {
+            return 0;
+        }
+        bool globals_watched = saved->globals_watched && frame->globals_watched;
+        uint32_t version = saved->globals_checked_version == frame->globals_checked_version ? saved->globals_checked_version : 0;
+        bool recursion_checked = saved->is_c_recursion_checked && frame->is_c_recursion_checked;
+        if (saved->globals_watched != globals_watched ||
+            saved->globals_checked_version != version ||
+            saved->is_c_recursion_checked != recursion_checked)
+        {
+            saved->globals_watched = globals_watched;
+            saved->globals_checked_version = version;
+            saved->is_c_recursion_checked = recursion_checked;
+            *changed = true;
+        }
+        int locals_len = frame->code->co_nlocalsplus;
+        int count = locals_len + stack_height + 1;
+        for (int i = 0; i < count; i++) {
+            JitOptRef symbol;
+            if (i < locals_len) {
+                symbol = frame->locals[i];
+            }
+            else if (i < locals_len + stack_height) {
+                symbol = frame->stack[i - locals_len];
+            }
+            else {
+                symbol = frame->callable;
+            }
+            JitOptSymbol temporary = { .tag = JIT_SYM_UNKNOWN_TAG };
+            JitOptRef normalized = PyJitRef_Wrap(&temporary);
+            if (!snapshot_from_symbol(&normalized, symbol)) {
+                return 0;
+            }
+            int ok = snapshot_join(&state->values[saved->value_offset + i], normalized, changed);
+            snapshot_clear(normalized);
+            if (!ok) {
+                return 0;
+            }
+        }
+    }
+    return 1;
+}
+
+static int
+block_state_materialize(const UOpBlockState *state, JitOptContext *ctx, _PyBloomFilter *dependencies)
+{
+    assert(state->frames != NULL);
+    assert(state->frame_count > 0);
+    _Py_uop_abstractcontext_init(ctx, dependencies);
+    for (int depth = 0; depth < state->frame_count; depth++) {
+        const UOpFrameState *saved = &state->frames[depth];
+        _Py_UOpsAbstractFrame *frame = _Py_uop_frame_new(ctx, saved->code, NULL, 0);
+        if (frame == NULL) {
+            return 0;
+        }
+        ctx->curr_frame_depth++;
+        int locals_len = saved->code->co_nlocalsplus;
+        int count = locals_len + saved->stack_height + 1;
+        for (int i = 0; i < count; i++) {
+            JitOptRef symbol = sym_new_unknown(ctx);
+            if (PyJitRef_IsNull(symbol)) {
+                return 0;
+            }
+            snapshot_assign(&symbol, state->values[saved->value_offset + i]);
+            if (i < locals_len) {
+                frame->locals[i] = symbol;
+            }
+            else if (i < locals_len + saved->stack_height) {
+                frame->stack[i - locals_len] = symbol;
+            }
+            else {
+                frame->callable = symbol;
+            }
+        }
+        frame->stack_pointer = frame->stack + saved->stack_height;
+        frame->func = saved->func;
+        frame->globals_watched = saved->globals_watched;
+        frame->globals_checked_version = saved->globals_checked_version;
+        frame->is_c_recursion_checked = saved->is_c_recursion_checked;
+    }
+    ctx->frame = &ctx->frames[state->frame_count - 1];
+    ctx->builtins_watched = state->builtins_watched;
+    return 1;
+}
+
+static void
+block_states_free(UOpBlockState *states, int length)
+{
+    if (states == NULL) {
+        return;
+    }
+    for (int i = 0; i < length; i++) {
+        if (states[i].frames == NULL) {
+            continue;
+        }
+        for (int j = 0; j < states[i].value_count; j++) {
+            snapshot_clear(states[i].values[j]);
+        }
+        PyMem_Free(states[i].frames);
+    }
+    PyMem_Free(states);
+}
+
+static int
+method_block_end(const uint8_t *block_starts, int start, int length)
+{
+    int end = start + 1;
+    while (end < length && !block_starts[end]) {
+        end++;
+    }
+    return end;
+}
+
+static void
+schedule_block(MethodAnalysis *analysis, int block)
+{
+    assert(block >= 0 && block < analysis->length);
+    assert(analysis->block_starts[block]);
+    UOpBlockState *state = &analysis->states[block];
+    if (!state->pending) {
+        assert(analysis->count < analysis->length);
+        state->pending = true;
+        analysis->worklist[analysis->count++] = block;
+    }
+}
+
+static int
+take_block(MethodAnalysis *analysis)
+{
+    assert(analysis->count > 0);
+    int block = analysis->worklist[--analysis->count];
+    assert(block >= 0 && block < analysis->length);
+    assert(analysis->block_starts[block]);
+    assert(analysis->states[block].pending);
+    analysis->states[block].pending = false;
+    return block;
+}
+
+static bool
+method_terminal(int opcode)
+{
+    return opcode == _RETURN_VALUE || opcode == _DEOPT || opcode == _EXIT;
+}
+
+static PyFunctionObject *
+method_inline_candidate(JitOptContext *ctx, JitOptRef callable, uint32_t func_version, bool *from_feedback)
+{
+    if (from_feedback != NULL) {
+        *from_feedback = false;
+    }
+#ifdef Py_GIL_DISABLED
+    return NULL;
+#else
+    PyObject *obj = sym_get_const(ctx, callable);
+    if (obj == NULL) {
+        if (!_PyFunction_IsVersionValid(func_version)) {
+            return NULL;
+        }
+        obj = (PyObject *)_PyFunction_LookupByVersion(func_version);
+        if (from_feedback != NULL) {
+            *from_feedback = obj != NULL;
+        }
+    }
+    if (obj == NULL || !PyFunction_Check(obj)) {
+        return NULL;
+    }
+    PyFunctionObject *func = (PyFunctionObject *)obj;
+    if (!_PyFunction_IsVersionValid(func->func_version)) {
+        return NULL;
+    }
+    PyCodeObject *code = (PyCodeObject *)func->func_code;
+    for (int depth = 0; depth < ctx->curr_frame_depth; depth++) {
+        if (ctx->frames[depth].code == code) {
+            return NULL;
+        }
+    }
+    if (ctx->curr_frame_depth >= MAX_ABSTRACT_FRAME_DEPTH ||
+        code->co_nlocalsplus > ctx->locals.end - ctx->locals.used ||
+        code->co_stacksize > ctx->stack.end - ctx->stack.used)
+    {
+        return NULL;
+    }
+    return func;
+#endif
+}
+
+static int
+method_jump_is_taken(JitOptContext *ctx, int opcode, JitOptRef condition)
+{
+    int truthiness;
+    switch (opcode) {
+        case _GUARD_IS_TRUE_POP:
+            truthiness = sym_truthiness(ctx, condition);
+            return truthiness < 0 ? -1 : !truthiness;
+        case _GUARD_IS_FALSE_POP:
+            truthiness = sym_truthiness(ctx, condition);
+            return truthiness < 0 ? -1 : truthiness;
+        case _GUARD_IS_NONE_POP:
+        case _GUARD_IS_NOT_NONE_POP: {
+            PyTypeObject *type = sym_get_type(condition);
+            if (type == NULL) {
+                return -1;
+            }
+            return (type == &_PyNone_Type) == (opcode == _GUARD_IS_NOT_NONE_POP);
+        }
+        default:
+            return -1;
+    }
+}
+
+static int
+run_method_block(
+    JitOptContext *ctx,
+    _PyUOpInstruction *input, int start, int end,
+    _PyUOpInstruction *output, int output_capacity,
+    MethodAnalysis *analysis, int *written)
+{
+    bool rewrite = analysis == NULL;
+    assert(rewrite == (written != NULL));
+    uint32_t opcode = UINT16_MAX;
+    _PyBloomFilter *dependencies = ctx->dependencies;
+    uop_buffer_init(&ctx->out_buffer, output, (uint32_t)output_capacity);
     JitOptRef *stack_pointer = ctx->frame->stack_pointer;
 
-    for (int i = 0; i < trace_len; i++) {
-        this_instr = &trace[i];
+    for (int i = start; i < end; i++) {
         if (ctx->done) {
-            // Don't do any more optimization, but
-            // we still need to reach a terminator for corrctness.
-            *(ctx->out_buffer.next++) = *this_instr;
-            if (is_terminator_uop(this_instr)) {
-                break;
+            if (rewrite) {
+                if (ctx->out_buffer.next >= ctx->out_buffer.end) {
+                    return 0;
+                }
+                *ctx->out_buffer.next++ = input[i];
             }
             continue;
         }
 
+        _PyUOpInstruction *this_instr = &input[i];
         int oparg = this_instr->oparg;
         opcode = this_instr->opcode;
-
         if (!CURRENT_FRAME_IS_INIT_SHIM()) {
             stack_pointer = ctx->frame->stack_pointer;
         }
-
-        DUMP_UOP(ctx, "abs", (int)(this_instr - trace), this_instr, stack_pointer);
-
+        int jump_is_taken = -1;
+        if (this_instr->format == UOP_FORMAT_JUMP &&
+            (opcode == _GUARD_IS_TRUE_POP ||
+             opcode == _GUARD_IS_FALSE_POP ||
+             opcode == _GUARD_IS_NONE_POP ||
+             opcode == _GUARD_IS_NOT_NONE_POP))
+        {
+            jump_is_taken = method_jump_is_taken(ctx, opcode, stack_pointer[-1]);
+        }
+        DUMP_UOP(ctx, "abs", i, this_instr, stack_pointer);
         _PyUOpInstruction *out_ptr = ctx->out_buffer.next;
+
+        if (rewrite && jump_is_taken >= 0) {
+            if (ctx->out_buffer.end - out_ptr < 1 + jump_is_taken) {
+                return 0;
+            }
+            // The condition is still consumed, but only one successor remains.
+            _PyUOpInstruction pop = {
+                .opcode = _POP_TOP,
+                .format = UOP_FORMAT_TARGET,
+                .target = this_instr->error_target,
+            };
+            optimize_pop_top(ctx, &pop, stack_pointer[-1]);
+        }
 
         switch (opcode) {
 
 #include "optimizer_cases.c.h"
 
             default:
-                DPRINTF(1, "\nUnknown opcode in abstract interpreter\n");
                 Py_UNREACHABLE();
         }
-        // If no ADD_OP was called during this iteration, copy the original instruction
+
+        if (ctx->contradiction || (ctx->done && !method_terminal(opcode))) {
+            if (!rewrite) {
+                ctx->contradiction = false;
+                ctx->done = false;
+                return 1;
+            }
+            ctx->out_buffer.next = out_ptr;
+            if (ctx->out_buffer.next >= ctx->out_buffer.end) {
+                return 0;
+            }
+            uint32_t target = this_instr->format == UOP_FORMAT_JUMP ? this_instr->error_target : this_instr->target;
+            *ctx->out_buffer.next++ = (_PyUOpInstruction){
+                .opcode = _DEOPT,
+                .format = UOP_FORMAT_TARGET,
+                .target = target,
+            };
+            ctx->contradiction = false;
+            ctx->done = false;
+            break;
+        }
         if (ctx->out_buffer.next == out_ptr) {
-            *(ctx->out_buffer.next++) = *this_instr;
+            if (ctx->out_buffer.next >= ctx->out_buffer.end) {
+                return 0;
+            }
+            *ctx->out_buffer.next++ = *this_instr;
+        }
+        if (ctx->out_of_space) {
+            return 0;
         }
         assert(ctx->frame != NULL);
-        DUMP_UOPS(ctx, "out", out_ptr, stack_pointer);
-        if (!CURRENT_FRAME_IS_INIT_SHIM() && !ctx->done) {
-            DPRINTF(3, " stack_level %d\n", STACK_LEVEL());
+        if (!ctx->done && (!CURRENT_FRAME_IS_INIT_SHIM() || opcode == _RETURN_VALUE)) {
             ctx->frame->stack_pointer = stack_pointer;
-            assert(STACK_LEVEL() >= 0);
+        }
+        DUMP_UOPS(ctx, "out", out_ptr, stack_pointer);
+
+        if (rewrite && jump_is_taken > 0) {
+            ADD_OP(_JUMP, 0, 0);
+            goto block_done;
+        }
+        if (!rewrite && this_instr->format == UOP_FORMAT_JUMP && jump_is_taken != 0) {
+            int target = this_instr->jump_target;
+            assert(target < analysis->length && analysis->block_starts[target]);
+            bool changed = false;
+            // Generic iterators only push a value on their success edge.
+            bool iterator_exit = opcode == _FOR_ITER_TIER_TWO ||
+                                 opcode == _FOR_ITER_VIRTUAL_TIER_TWO ||
+                                 opcode == _ITER_NEXT_INLINE;
+            ctx->frame->stack_pointer -= iterator_exit;
+            int status = block_state_merge(&analysis->states[target], ctx, &changed);
+            ctx->frame->stack_pointer += iterator_exit;
+            if (status <= 0) {
+                return status;
+            }
+            if (changed) {
+                schedule_block(analysis, target);
+            }
+            if (jump_is_taken > 0) {
+                goto block_done;
+            }
         }
     }
-    if (ctx->out_of_space) {
-        DPRINTF(3, "\n");
-        DPRINTF(1, "Out of space in abstract interpreter\n");
+block_done:
+    if (written != NULL) {
+        *written = uop_buffer_length(&ctx->out_buffer);
     }
-    if (ctx->contradiction) {
-        // Attempted to push a "bottom" (contradiction) symbol onto the stack.
-        // This means that the abstract interpreter has optimized to trace
-        // to an unreachable estate.
-        // We *could* generate an _EXIT_TRACE or _FATAL_ERROR here, but hitting
-        // bottom usually indicates an optimizer bug, so we are probably better off
-        // retrying later.
-        DPRINTF(3, "\n");
-        DPRINTF(1, "Hit bottom in abstract interpreter\n");
-        _Py_uop_abstractcontext_fini(ctx);
-        OPT_STAT_INC(optimizer_contradiction);
-        return 0;
-    }
-
-    /* Either reached the end or cannot optimize further, but there
-     * would be no benefit in retrying later */
-    _Py_uop_abstractcontext_fini(ctx);
-    // Check that the trace ends with a proper terminator
-    if (uop_buffer_length(&ctx->out_buffer) > 0) {
-        assert(is_terminator_uop(uop_buffer_last(&ctx->out_buffer)));
-    }
-
-    return uop_buffer_length(&ctx->out_buffer);
+    return ctx->out_of_space ? 0 : 1;
 
 error:
-    DPRINTF(3, "\n");
-    DPRINTF(1, "Encountered error in abstract interpreter\n");
     if (opcode <= MAX_UOP_ID) {
         OPT_ERROR_IN_OPCODE(opcode);
     }
-    _Py_uop_abstractcontext_fini(ctx);
-
-    assert(PyErr_Occurred());
-    PyErr_Clear();
-
-    return 0;
-
+    return -1;
 }
 
-const uint16_t op_without_push[MAX_UOP_ID + 1] = {
-    [_COPY] = _NOP,
-    [_LOAD_CONST_INLINE] = _NOP,
-    [_LOAD_CONST_INLINE_BORROW] = _NOP,
-    [_LOAD_FAST] = _NOP,
-    [_LOAD_FAST_BORROW] = _NOP,
-    [_LOAD_SMALL_INT] = _NOP,
-    [_PUSH_NULL] = _NOP,
-};
-
-const bool op_skip[MAX_UOP_ID + 1] = {
-    [_NOP] = true,
-    [_CHECK_VALIDITY] = true,
-    [_CHECK_PERIODIC] = true,
-    [_SET_IP] = true,
-};
-
-const uint16_t op_without_pop[MAX_UOP_ID + 1] = {
-    [_POP_TOP] = _NOP,
-    [_POP_TOP_NOP] = _NOP,
-    [_POP_TOP_INT] = _NOP,
-    [_POP_TOP_FLOAT] = _NOP,
-    [_POP_TOP_UNICODE] = _NOP,
-};
-
-
-static int
-remove_unneeded_uops(_PyUOpInstruction *buffer, int buffer_size)
-{
-    /* Remove _SET_IP and _CHECK_VALIDITY where possible.
-     * _SET_IP is needed if the following instruction escapes or
-     * could error. _CHECK_VALIDITY is needed if the previous
-     * instruction could have escaped. */
-    int last_set_ip = -1;
-    bool may_have_escaped = true;
-    for (int pc = 0; pc < buffer_size; pc++) {
-        int opcode = buffer[pc].opcode;
-        switch (opcode) {
-            case _START_EXECUTOR:
-                may_have_escaped = false;
-                break;
-            case _SET_IP:
-                buffer[pc].opcode = _NOP;
-                last_set_ip = pc;
-                break;
-            case _CHECK_VALIDITY:
-                if (may_have_escaped) {
-                    may_have_escaped = false;
-                }
-                else {
-                    buffer[pc].opcode = _NOP;
-                }
-                break;
-            case _EXIT_TRACE:
-            default:
-            {
-                // Cancel out pushes and pops, repeatedly. So:
-                //     _LOAD_FAST + _POP_TOP + _POP_TOP + _LOAD_CONST_INLINE_BORROW + _POP_TOP
-                // ...becomes:
-                //     _NOP + _NOP + _POP_TOP + _NOP + _NOP
-                while (op_without_pop[opcode]) {
-                    _PyUOpInstruction *last = &buffer[pc - 1];
-                    while (op_skip[last->opcode]) {
-                        last--;
-                    }
-                    if (op_without_push[last->opcode] && op_without_pop[opcode]) {
-                        last->opcode = op_without_push[last->opcode];
-                        opcode = buffer[pc].opcode = op_without_pop[opcode];
-                        if (op_without_pop[last->opcode]) {
-                            opcode = last->opcode;
-                            pc = (int)(last - buffer);
-                        }
-                    }
-                    else {
-                        break;
-                    }
-                }
-                /* _PUSH_FRAME doesn't escape or error, but it
-                 * does need the IP for the return address */
-                bool needs_ip = (opcode == _PUSH_FRAME || opcode == _YIELD_VALUE || opcode == _DYNAMIC_EXIT || opcode == _EXIT_TRACE);
-                if (_PyUop_Flags[opcode] & HAS_ESCAPES_FLAG) {
-                    needs_ip = true;
-                    may_have_escaped = true;
-                }
-                if (needs_ip && last_set_ip >= 0) {
-                    assert(buffer[last_set_ip].opcode == _NOP);
-                    buffer[last_set_ip].opcode = _SET_IP;
-                    last_set_ip = -1;
-                }
-                if (opcode == _EXIT_TRACE) {
-                    return pc + 1;
-                }
-                break;
-            }
-            case _JUMP_TO_TOP:
-            case _DYNAMIC_EXIT:
-            case _DEOPT:
-                return pc + 1;
-        }
-    }
-    Py_UNREACHABLE();
-}
-
-//  0 - failure, no error raised, just fall back to Tier 1
-// -1 - failure, and raise error
-//  > 0 - length of optimized trace
 int
 _Py_uop_analyze_and_optimize(
-    _PyThreadStateImpl *tstate,
-    _PyUOpInstruction *buffer,
-    int length,
-    int curr_stacklen,
-    _PyUOpInstruction *output,
-    _PyBloomFilter *dependencies
-)
+    PyFunctionObject *func,
+    _PyUOpInstruction *input, int length,
+    _PyUOpInstruction *output, int output_capacity,
+    _PyBloomFilter *dependencies)
 {
     OPT_STAT_INC(optimizer_attempts);
-
-    length = optimize_uops(
-        tstate, buffer, length, curr_stacklen, output, dependencies);
-
-    if (length == 0) {
-        return length;
+    assert(PyFunction_Check(func));
+    assert(length > 0);
+    int input_length = length;
+    PyCodeObject *code = (PyCodeObject *)func->func_code;
+    UOpBlockState *states = PyMem_Calloc((size_t)length, sizeof(*states));
+    uint8_t *block_starts = PyMem_Malloc((size_t)length);
+    int *worklist = PyMem_Malloc((size_t)length * sizeof(*worklist));
+    uint16_t *index_map = PyMem_Malloc((size_t)length * sizeof(*index_map));
+    _PyUOpInstruction *working = PyMem_Malloc((size_t)length * sizeof(*working));
+    JitOptContext *ctx = PyMem_Malloc(sizeof(*ctx));
+    bool allocation_failed = states == NULL || block_starts == NULL || worklist == NULL || index_map == NULL || working == NULL || ctx == NULL;
+    if (allocation_failed) {
+        PyErr_NoMemory();
+        length = -1;
+        goto done;
     }
 
-    assert(length > 0);
+    PyInterpreterState *interp = _PyInterpreterState_GET();
+    _PyOnceFlag_CallOnce(&interp->dict_state.watcher_setup_once, _setup_optimizer_watchers, NULL);
+    uop_find_block_starts(input, length, block_starts);
+    for (int i = 0; i < length; i++) {
+        index_map[i] = UINT16_MAX;
+    }
 
-    length = remove_unneeded_uops(output, length);
-    assert(length > 0);
+    _Py_uop_abstractcontext_init(ctx, dependencies);
+    _Py_UOpsAbstractFrame *entry_frame = _Py_uop_frame_new(ctx, code, NULL, 0);
+    if (entry_frame == NULL) {
+        _Py_uop_abstractcontext_fini(ctx);
+        length = 0;
+        goto done;
+    }
+    // Methods enter before MAKE_CELL/COPY_FREE_VARS, with only arguments set.
+    int initialized_locals = code->co_argcount + code->co_kwonlyargcount +
+                             !!(code->co_flags & CO_VARARGS) +
+                             !!(code->co_flags & CO_VARKEYWORDS);
+    for (int i = initialized_locals; i < code->co_nlocalsplus; i++) {
+        sym_set_null(entry_frame->locals[i]);
+    }
+    entry_frame->func = func;
+    ctx->curr_frame_depth++;
+    ctx->frame = entry_frame;
+    bool changed = false;
+    int status = block_state_merge(&states[0], ctx, &changed);
+    if (status <= 0) {
+        _Py_uop_abstractcontext_fini(ctx);
+        length = status;
+        goto done;
+    }
+    assert(changed);
+    _Py_uop_abstractcontext_fini(ctx);
 
+    MethodAnalysis analysis = {
+        .states = states,
+        .block_starts = block_starts,
+        .worklist = worklist,
+        .length = length,
+    };
+    schedule_block(&analysis, 0);
+    while (analysis.count != 0) {
+        int start = take_block(&analysis);
+        int end = method_block_end(analysis.block_starts, start, analysis.length);
+        if (!block_state_materialize(&states[start], ctx, dependencies)) {
+            _Py_uop_abstractcontext_fini(ctx);
+            length = 0;
+            goto done;
+        }
+        memcpy(working, input, (size_t)length * sizeof(*working));
+        status = run_method_block(ctx, working, start, end, output, output_capacity, &analysis, NULL);
+        _Py_uop_abstractcontext_fini(ctx);
+        if (status <= 0) {
+            length = status;
+            goto done;
+        }
+    }
+
+    int output_length = 0;
+    for (int start = 0; start < input_length;) {
+        assert(output_length <= output_capacity);
+        assert(block_starts[start]);
+        int end = method_block_end(block_starts, start, input_length);
+        if (states[start].frames == NULL) {
+            start = end;
+            continue;
+        }
+        if (output_length > UINT16_MAX) {
+            length = 0;
+            goto done;
+        }
+        index_map[start] = (uint16_t)output_length;
+        int written = 0;
+        if (!block_state_materialize(&states[start], ctx, dependencies)) {
+            _Py_uop_abstractcontext_fini(ctx);
+            length = 0;
+            goto done;
+        }
+        memcpy(working, input, (size_t)input_length * sizeof(*working));
+        _PyUOpInstruction *block_output = &output[output_length];
+        int block_capacity = output_capacity - output_length;
+        status = run_method_block(ctx, working, start, end, block_output, block_capacity, NULL, &written);
+        _Py_uop_abstractcontext_fini(ctx);
+        if (status <= 0) {
+            length = status;
+            goto done;
+        }
+        output_length += written;
+        start = end;
+    }
+    if (output_length > UINT16_MAX) {
+        length = 0;
+        goto done;
+    }
+    for (int i = 0; i < output_length; i++) {
+        if (output[i].format != UOP_FORMAT_JUMP) {
+            continue;
+        }
+        int target = output[i].jump_target;
+        if (target >= input_length || index_map[target] == UINT16_MAX) {
+            length = 0;
+            goto done;
+        }
+        output[i].jump_target = index_map[target];
+    }
+    length = output_length;
     OPT_STAT_INC(optimizer_successes);
+
+done:
+    block_states_free(states, input_length);
+    PyMem_Free(block_starts);
+    PyMem_Free(worklist);
+    PyMem_Free(index_map);
+    PyMem_Free(working);
+    PyMem_Free(ctx);
+    if (length == 0 && PyErr_Occurred()) {
+        PyErr_Clear();
+    }
     return length;
 }
 

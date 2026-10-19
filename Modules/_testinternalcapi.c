@@ -11,7 +11,6 @@
 
 #include "Python.h"
 #include <string.h>
-#include "pycore_backoff.h"       // JUMP_BACKWARD_INITIAL_VALUE
 #include "pycore_bitutils.h"      // _Py_bswap32()
 #include "pycore_bytesobject.h"   // _PyBytes_Find()
 #include "pycore_ceval.h"         // _PyEval_AddPendingCall()
@@ -340,39 +339,60 @@ get_jit_code_ranges(PyObject *self, PyObject *Py_UNUSED(args))
     if (interp == NULL) {
         return ranges;
     }
-    for (size_t i = 0; i < interp->executor_count; i++) {
+    typedef struct {
+        uintptr_t start;
+        uintptr_t end;
+    } JitRange;
+    FT_MUTEX_LOCK(&interp->executor_mutex);
+    size_t count = interp->executor_count;
+    JitRange *snapshot = PyMem_Malloc(count * sizeof(*snapshot));
+    if (snapshot == NULL && count != 0) {
+        FT_MUTEX_UNLOCK(&interp->executor_mutex);
+        Py_DECREF(ranges);
+        return PyErr_NoMemory();
+    }
+    size_t range_count = 0;
+    for (size_t i = 0; i < count; i++) {
         _PyExecutorObject *exec = interp->executor_ptrs[i];
         if (exec->jit_code == NULL || exec->jit_size == 0) {
             continue;
         }
-        uintptr_t start = (uintptr_t)exec->jit_code;
-        uintptr_t end = start + exec->jit_size;
-        PyObject *start_obj = PyLong_FromUnsignedLongLong(start);
-        PyObject *end_obj = PyLong_FromUnsignedLongLong(end);
+        snapshot[range_count].start = (uintptr_t)exec->jit_code;
+        snapshot[range_count].end = snapshot[range_count].start + exec->jit_size;
+        range_count++;
+    }
+    FT_MUTEX_UNLOCK(&interp->executor_mutex);
+    for (size_t i = 0; i < range_count; i++) {
+        PyObject *start_obj = PyLong_FromUnsignedLongLong(snapshot[i].start);
+        PyObject *end_obj = PyLong_FromUnsignedLongLong(snapshot[i].end);
         if (start_obj == NULL || end_obj == NULL) {
             Py_XDECREF(start_obj);
             Py_XDECREF(end_obj);
-            Py_DECREF(ranges);
-            return NULL;
+            goto error;
         }
         PyObject *pair = PyTuple_New(2);
         if (pair == NULL) {
             Py_DECREF(start_obj);
             Py_DECREF(end_obj);
-            Py_DECREF(ranges);
-            return NULL;
+            goto error;
         }
         PyTuple_SET_ITEM(pair, 0, start_obj);
         PyTuple_SET_ITEM(pair, 1, end_obj);
         if (PyList_Append(ranges, pair) < 0) {
             Py_DECREF(pair);
-            Py_DECREF(ranges);
-            return NULL;
+            goto error;
         }
         Py_DECREF(pair);
     }
+    PyMem_Free(snapshot);
 #endif
     return ranges;
+#ifdef _Py_JIT
+error:
+    PyMem_Free(snapshot);
+    Py_DECREF(ranges);
+    return NULL;
+#endif
 }
 
 static PyObject *
@@ -1798,30 +1818,6 @@ invalidate_executors(PyObject *self, PyObject *obj)
     PyInterpreterState *interp = PyInterpreterState_Get();
     _Py_Executors_InvalidateDependency(interp, obj, 1);
     Py_RETURN_NONE;
-}
-
-static PyObject *
-clear_executor_deletion_list(PyObject *self, PyObject *Py_UNUSED(ignored))
-{
-    PyInterpreterState *interp = PyInterpreterState_Get();
-    _Py_ClearExecutorDeletionList(interp);
-    Py_RETURN_NONE;
-}
-
-static PyObject *
-get_exit_executor(PyObject *self, PyObject *arg)
-{
-    if (!PyLong_CheckExact(arg)) {
-        PyErr_SetString(PyExc_TypeError, "argument must be an ID to an _PyExitData");
-        return NULL;
-    }
-    uint64_t ptr;
-    if (PyLong_AsUInt64(arg, &ptr) < 0) {
-        // Error set by PyLong API
-        return NULL;
-    }
-    _PyExitData *exit = (_PyExitData *)ptr;
-    return Py_NewRef(exit->executor);
 }
 
 #endif
@@ -3315,8 +3311,6 @@ static PyMethodDef module_functions[] = {
 #ifdef _Py_TIER2
     {"add_executor_dependency", add_executor_dependency, METH_VARARGS, NULL},
     {"invalidate_executors", invalidate_executors, METH_O, NULL},
-    {"clear_executor_deletion_list", clear_executor_deletion_list, METH_NOARGS, NULL},
-    {"get_exit_executor", get_exit_executor, METH_O, NULL},
 #endif
     {"pending_threadfunc", _PyCFunction_CAST(pending_threadfunc),
      METH_VARARGS | METH_KEYWORDS},
@@ -3402,8 +3396,6 @@ static PyMethodDef module_functions[] = {
 static int
 module_exec(PyObject *module)
 {
-    PyInterpreterState *interp = PyInterpreterState_Get();
-
     if (_PyTestInternalCapi_Init_Lock(module) < 0) {
         return 1;
     }
@@ -3454,18 +3446,13 @@ module_exec(PyObject *module)
         return 1;
     }
 
-    // + 1 more due to one loop spent on tracing.
-    unsigned long threshold = interp->opt_config.jump_backward_initial_value + 2;
-    if (PyModule_Add(module, "TIER2_THRESHOLD",
-                        PyLong_FromUnsignedLong(threshold)) < 0) {
+    unsigned long threshold = _Py_JIT_THRESHOLD;
+    if (PyModule_Add(module, "TIER2_THRESHOLD", PyLong_FromUnsignedLong(threshold)) < 0) {
         return 1;
     }
 
-    // + 1 to specialize from RESUME to RESUME_CHECK_JIT
-    // + 1 more due to one loop spent on tracing.
-    long resume_threshold = interp->opt_config.resume_initial_value + 2;
-    if (PyModule_Add(module, "TIER2_RESUME_THRESHOLD",
-                    PyLong_FromLong(resume_threshold)) < 0) {
+    long resume_threshold = _Py_JIT_THRESHOLD;
+    if (PyModule_Add(module, "TIER2_RESUME_THRESHOLD", PyLong_FromLong(resume_threshold)) < 0) {
         return 1;
     }
 

@@ -1079,21 +1079,6 @@ _PyObjectArray_Free(PyObject **array, PyObject **scratch)
     }
 }
 
-#if _Py_TIER2
-// 0 for success, -1  for error.
-static int
-stop_tracing_and_jit(PyThreadState *tstate, _PyInterpreterFrame *frame)
-{
-    int _is_sys_tracing = (tstate->c_tracefunc != NULL) || (tstate->c_profilefunc != NULL);
-    int err = 0;
-    if (!_PyErr_Occurred(tstate) && !_is_sys_tracing) {
-        err = _PyOptimizer_Optimize(frame, tstate);
-    }
-    _PyJit_FinalizeTracing(tstate, err);
-    return err;
-}
-#endif
-
 /* _PyEval_EvalFrameDefault is too large to optimize for speed with PGO on MSVC.
  */
 #if (defined(_MSC_VER) && \
@@ -1246,7 +1231,6 @@ _PyEval_EvalFrameDefault(PyThreadState *tstate, _PyInterpreterFrame *frame, int 
     int oparg;         /* Current opcode argument, if any */
     assert(tstate->current_frame == NULL || tstate->current_frame->stackpointer != NULL);
 #if !USE_COMPUTED_GOTOS
-    uint8_t tracing_mode = 0;
     uint8_t dispatch_code;
 #endif
 #endif
@@ -1376,21 +1360,19 @@ _PyTier2Interpreter(
     int oparg;
     /* Set up "jit" state after entry from tier 1.
      * This mimics what the jit shim function does. */
-    tstate->jit_exit = NULL;
     _PyStackRef _tos_cache0 = PyStackRef_ZERO_BITS;
     _PyStackRef _tos_cache1 = PyStackRef_ZERO_BITS;
     _PyStackRef _tos_cache2 = PyStackRef_ZERO_BITS;
     int current_cached_values = 0;
 
-tier2_start:
-
-    next_uop = current_executor->trace;
-    assert(next_uop->opcode == _START_EXECUTOR_r00 + current_cached_values ||
-        next_uop->opcode == _COLD_EXIT_r00 + current_cached_values ||
-        next_uop->opcode == _COLD_DYNAMIC_EXIT_r00 + current_cached_values);
+    next_uop = current_executor->uops;
+    assert(next_uop->opcode == _START_EXECUTOR_r00 + current_cached_values);
 
 #undef LOAD_IP
-#define LOAD_IP(UNUSED) (void)0
+#define LOAD_IP(OFFSET)           \
+do {                              \
+    frame->instr_ptr += (OFFSET); \
+} while (0)
 
 #ifdef Py_STATS
 // Disable these macros that apply to Tier 1 stats when we are in Tier 2
@@ -1409,9 +1391,7 @@ tier2_start:
     uint64_t trace_uop_execution_counter = 0;
 #endif
 
-    assert(next_uop->opcode == _START_EXECUTOR_r00 ||
-        next_uop->opcode == _COLD_EXIT_r00 ||
-        next_uop->opcode == _COLD_DYNAMIC_EXIT_r00);
+    assert(next_uop->opcode == _START_EXECUTOR_r00);
 tier2_dispatch:
     for (;;) {
         uopcode = next_uop->opcode;
@@ -1429,7 +1409,7 @@ tier2_dispatch:
                 printf("%4d uop: ", 0);
             }
             else {
-                printf("%4d uop: ", (int)(next_uop - current_executor->trace));
+                printf("%4d uop: ", (int)(next_uop - current_executor->uops));
             }
             _PyUOpPrint(next_uop);
             printf("\n");
@@ -1454,7 +1434,7 @@ tier2_dispatch:
             {
                 printf("Unknown uop: ");
                 _PyUOpPrint(&next_uop[-1]);
-                printf(" @ %d\n", (int)(next_uop - current_executor->trace - 1));
+                printf(" @ %d\n", (int)(next_uop - current_executor->uops - 1));
                 Py_FatalError("Unknown uop");
             }
 #else
@@ -1470,20 +1450,20 @@ jump_to_error_target:
         printf("Error: [UOp ");
         _PyUOpPrint(&next_uop[-1]);
         printf(" @ %d -> %s]\n",
-               (int)(next_uop - current_executor->trace - 1),
+               (int)(next_uop - current_executor->uops - 1),
                _PyOpcode_OpName[frame->instr_ptr->op.code]);
         fflush(stdout);
     }
 #endif
     assert(next_uop[-1].format == UOP_FORMAT_JUMP);
     uint16_t target = uop_get_error_target(&next_uop[-1]);
-    next_uop = current_executor->trace + target;
+    next_uop = current_executor->uops + target;
     goto tier2_dispatch;
 
 jump_to_jump_target:
     assert(next_uop[-1].format == UOP_FORMAT_JUMP);
     target = uop_get_jump_target(&next_uop[-1]);
-    next_uop = current_executor->trace + target;
+    next_uop = current_executor->uops + target;
     goto tier2_dispatch;
 
 }

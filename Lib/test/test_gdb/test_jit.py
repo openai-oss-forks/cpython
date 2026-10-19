@@ -97,11 +97,10 @@ class JitBacktraceTests(DebuggerTests):
 
     def _assert_jit_backtrace_shape(self, gdb_output, *, anchor_at_top):
         # Shape assertions applied to every JIT backtrace we produce:
-        #   1. The synthetic JIT symbol appears exactly once. A second
-        #      py::jit:executor frame would mean the unwinder is
-        #      materializing two native frames for a single logical JIT
-        #      region, or failing to unwind out of the region entirely.
-        #   2. The unwinder must climb directly back out of the JIT region
+        #   1. The synthetic JIT symbol appears exactly twice: the method
+        #      JIT compiles both jit_bt_hot activations, separated by the
+        #      operator.call callback.
+        #   2. The unwinder must climb directly back out of each JIT region
         #      into the eval loop. _PyJIT_Entry only exists to establish the
         #      physical frame; the synthetic executor FDE collapses it away.
         #   3. For tests that assert a specific entry PC, the JIT frame
@@ -112,8 +111,8 @@ class JitBacktraceTests(DebuggerTests):
         jit_frames = [frame for frame in frames if JIT_EXECUTOR_FRAME in frame]
         jit_count = len(jit_frames)
         self.assertEqual(
-            jit_count, 1,
-            f"expected exactly 1 {JIT_EXECUTOR_FRAME} frame, got {jit_count}\n"
+            jit_count, 2,
+            f"expected exactly 2 {JIT_EXECUTOR_FRAME} frames, got {jit_count}\n"
             f"backtrace:\n{backtrace}",
         )
         eval_frames = [frame for frame in frames if re.search(EVAL_FRAME_RE, frame)]
@@ -123,28 +122,15 @@ class JitBacktraceTests(DebuggerTests):
             f"expected at least one _PyEval_* frame, got {eval_count}\n"
             f"backtrace:\n{backtrace}",
         )
-        jit_frame_index = next(
-            i for i, frame in enumerate(frames) if JIT_EXECUTOR_FRAME in frame
-        )
-        frames_after_jit = frames[jit_frame_index + 1:]
-        first_eval_offset = next(
-            (
-                i for i, frame in enumerate(frames_after_jit)
-                if re.search(EVAL_FRAME_RE, frame)
-            ),
-            None,
-        )
-        self.assertIsNotNone(
-            first_eval_offset,
-            f"expected an eval frame after the JIT frame\n"
-            f"backtrace:\n{backtrace}",
-        )
-        unexpected_between = frames_after_jit[:first_eval_offset]
-        self.assertFalse(
-            unexpected_between,
-            "expected the executor frame to unwind directly into eval\n"
-            f"backtrace:\n{backtrace}",
-        )
+        for i, frame in enumerate(frames):
+            if JIT_EXECUTOR_FRAME in frame:
+                self.assertLess(i + 1, len(frames),
+                                f"missing frame after JIT frame:\n{backtrace}")
+                self.assertRegex(
+                    frames[i + 1], EVAL_FRAME_RE,
+                    "expected each executor frame to unwind directly into eval\n"
+                    f"backtrace:\n{backtrace}",
+                )
         relevant_end = max(
             i
             for i, frame in enumerate(frames)

@@ -150,7 +150,6 @@ dummy_func(
 
         family(RESUME, 1) = {
             RESUME_CHECK,
-            RESUME_CHECK_JIT,
         };
 
         macro(NOT_TAKEN) = NOP;
@@ -173,7 +172,7 @@ dummy_func(
         }
 
         tier1 op(_QUICKEN_RESUME, (counter/1 --)) {
-            _Py_Specialize_Resume(this_instr, tstate, frame);
+            _Py_Specialize_Resume(this_instr, tstate);
         }
 
         tier1 op(_MAYBE_INSTRUMENT, (--)) {
@@ -241,11 +240,6 @@ dummy_func(
                      ((_PyThreadStateImpl *)tstate)->tlbc_index);
             #endif
         }
-
-        macro(RESUME_CHECK_JIT) =
-            unused/1 +
-            _RESUME_CHECK +
-            _JIT;
 
         op(_MONITOR_RESUME, (--)) {
             int err = _Py_call_instrumentation(
@@ -597,7 +591,6 @@ dummy_func(
 
         macro(TO_BOOL_ALWAYS_TRUE) =
             unused/1 +
-            _RECORD_TOS_TYPE +
             _GUARD_TYPE_VERSION +
             _REPLACE_WITH_TRUE +
             POP_TOP;
@@ -1312,7 +1305,6 @@ dummy_func(
         }
 
         macro(BINARY_OP_SUBSCR_DICT) =
-            _RECORD_NOS_TYPE +
             _GUARD_NOS_DICT_SUBSCRIPT + unused/5 + _BINARY_OP_SUBSCR_DICT + POP_TOP + POP_TOP;
 
         tier2 op(_BINARY_OP_SUBSCR_DICT_KNOWN_HASH, (dict_st, sub_st, hash/4 -- res, ds, ss)) {
@@ -1360,6 +1352,22 @@ dummy_func(
             getitem = PyStackRef_FromPyObjectNew(getitem_o);
         }
 
+        tier2 op(_BINARY_OP_SUBSCR_CHECK_FUNC_INLINE, (func_version/2, container, unused -- container, unused, getitem)) {
+            PyTypeObject *tp = Py_TYPE(PyStackRef_AsPyObjectBorrow(container));
+            EXIT_IF(!PyType_HasFeature(tp, Py_TPFLAGS_HEAPTYPE));
+            PyHeapTypeObject *ht = (PyHeapTypeObject *)tp;
+            PyObject *getitem_o = FT_ATOMIC_LOAD_PTR_ACQUIRE(ht->_spec_cache.getitem);
+            EXIT_IF(getitem_o == NULL);
+            assert(PyFunction_Check(getitem_o));
+            uint32_t cached_version = FT_ATOMIC_LOAD_UINT32_RELAXED(ht->_spec_cache.getitem_version);
+            EXIT_IF(cached_version != func_version);
+            EXIT_IF(((PyFunctionObject *)getitem_o)->func_version != cached_version);
+            PyCodeObject *code = (PyCodeObject *)PyFunction_GET_CODE(getitem_o);
+            assert(code->co_argcount == 2);
+            EXIT_IF(!_PyThreadState_HasStackSpace(tstate, code->co_framesize));
+            getitem = PyStackRef_FromPyObjectNew(getitem_o);
+        }
+
         op(_BINARY_OP_SUBSCR_INIT_CALL, (container, sub, getitem -- new_frame)) {
             STAT_INC(BINARY_OP, hit);
             _PyInterpreterFrame* pushed_frame = _PyFrame_PushUnchecked(tstate, getitem, 2, frame);
@@ -1370,8 +1378,18 @@ dummy_func(
             new_frame = PyStackRef_Wrap(pushed_frame);
         }
 
+        tier2 op(_BINARY_OP_SUBSCR_TIER_TWO, (container, sub -- res)) {
+            PyObject *container_o = PyStackRef_AsPyObjectBorrow(container);
+            PyObject *sub_o = PyStackRef_AsPyObjectBorrow(sub);
+            PyObject *res_o = PyObject_GetItem(container_o, sub_o);
+            if (res_o == NULL) {
+                ERROR_NO_POP();
+            }
+            DECREF_INPUTS();
+            res = PyStackRef_FromPyObjectSteal(res_o);
+        }
+
         macro(BINARY_OP_SUBSCR_GETITEM) =
-            _RECORD_NOS +
             unused/5 + // Skip over the counter and cache
             _CHECK_PEP_523 +
             _BINARY_OP_SUBSCR_CHECK_FUNC +
@@ -1451,7 +1469,6 @@ dummy_func(
         }
 
         macro(STORE_SUBSCR_DICT) =
-            _RECORD_NOS_TYPE +
             _GUARD_NOS_DICT_STORE_SUBSCRIPT + unused/1 + _STORE_SUBSCR_DICT + POP_TOP;
 
         op(_STORE_SUBSCR_DICT, (value, dict_st, sub -- st)) {
@@ -1739,7 +1756,6 @@ dummy_func(
 
         macro(SEND_GEN) =
             unused/1 +
-            _RECORD_3OS_GEN_FUNC +
             _CHECK_PEP_523 +
             _SEND_GEN_FRAME +
             _PUSH_FRAME;
@@ -2770,7 +2786,6 @@ dummy_func(
         }
 
         macro(LOAD_SUPER_ATTR_METHOD) =
-            _RECORD_NOS +
             unused/1 +
             _GUARD_LOAD_SUPER_ATTR_METHOD +
             _LOAD_SUPER_ATTR_METHOD;
@@ -2918,7 +2933,6 @@ dummy_func(
 
         macro(LOAD_ATTR_INSTANCE_VALUE) =
             unused/1 + // Skip over the counter
-            _RECORD_TOS_TYPE +
             _GUARD_TYPE_VERSION +
             _CHECK_MANAGED_OBJECT_HAS_VALUES +
             _LOAD_ATTR_INSTANCE_VALUE +
@@ -3000,7 +3014,6 @@ dummy_func(
 
         macro(LOAD_ATTR_WITH_HINT) =
             unused/1 +
-            _RECORD_TOS_TYPE +
             _GUARD_TYPE_VERSION +
             _LOAD_ATTR_WITH_HINT +
             POP_TOP +
@@ -3026,7 +3039,6 @@ dummy_func(
 
         macro(LOAD_ATTR_SLOT) =
             unused/1 +
-            _RECORD_TOS_TYPE +
             _GUARD_TYPE_VERSION +
             _LOAD_ATTR_SLOT +  // NOTE: This action may also deopt
             POP_TOP +
@@ -3050,7 +3062,6 @@ dummy_func(
 
         macro(LOAD_ATTR_CLASS) =
             unused/1 +
-            _RECORD_TOS +
             _CHECK_ATTR_CLASS +
             unused/2 +
             _LOAD_ATTR_CLASS +
@@ -3058,7 +3069,6 @@ dummy_func(
 
         macro(LOAD_ATTR_CLASS_WITH_METACLASS_CHECK) =
             unused/1 +
-            _RECORD_TOS +
             _GUARD_TYPE_VERSION +
             _CHECK_ATTR_CLASS +
             _LOAD_ATTR_CLASS +
@@ -3080,7 +3090,6 @@ dummy_func(
 
         macro(LOAD_ATTR_PROPERTY) =
             unused/1 +
-            _RECORD_TOS_TYPE +
             _GUARD_TYPE_VERSION +
             _CHECK_PEP_523 +
             _LOAD_ATTR_PROPERTY_FRAME +
@@ -3106,9 +3115,22 @@ dummy_func(
             new_frame = PyStackRef_Wrap(pushed_frame);
         }
 
+        tier2 op(_LOAD_ATTR_PROPERTY_TIER_TWO, (owner -- attr)) {
+            PyObject *name = GETITEM(FRAME_CO_NAMES, oparg >> 1);
+            attr = _PyObject_GetAttrStackRef(PyStackRef_AsPyObjectBorrow(owner), name);
+            PyStackRef_CLOSE(owner);
+            ERROR_IF(PyStackRef_IsNull(attr));
+        }
+
+        tier2 op(_LOAD_ATTR_GETATTRIBUTE_OVERRIDDEN_TIER_TWO, (owner -- attr)) {
+            PyObject *name = GETITEM(FRAME_CO_NAMES, oparg >> 1);
+            attr = _PyObject_GetAttrStackRef(PyStackRef_AsPyObjectBorrow(owner), name);
+            PyStackRef_CLOSE(owner);
+            ERROR_IF(PyStackRef_IsNull(attr));
+        }
+
         macro(LOAD_ATTR_GETATTRIBUTE_OVERRIDDEN) =
             unused/1 +
-            _RECORD_TOS_TYPE +
             _GUARD_TYPE_VERSION +
             _CHECK_PEP_523 +
             _LOAD_ATTR_GETATTRIBUTE_OVERRIDDEN_FRAME +
@@ -3152,7 +3174,6 @@ dummy_func(
 
         macro(STORE_ATTR_INSTANCE_VALUE) =
             unused/1 +
-            _RECORD_TOS_TYPE +
             _LOCK_OBJECT +
             _GUARD_TYPE_VERSION_LOCKED +
             _GUARD_DORV_NO_DICT +
@@ -3196,7 +3217,6 @@ dummy_func(
 
         macro(STORE_ATTR_WITH_HINT) =
             unused/1 +
-            _RECORD_TOS_TYPE +
             _GUARD_TYPE_VERSION +
             _STORE_ATTR_WITH_HINT +
             POP_TOP;
@@ -3217,7 +3237,6 @@ dummy_func(
 
         macro(STORE_ATTR_SLOT) =
             unused/1 +
-            _RECORD_TOS_TYPE +
             _GUARD_TYPE_VERSION +
             _STORE_ATTR_SLOT +
             POP_TOP;
@@ -3516,39 +3535,17 @@ dummy_func(
             if (this_instr->op.code == JUMP_BACKWARD) {
                 uint8_t desired = tstate->interp->jit ? JUMP_BACKWARD_JIT : JUMP_BACKWARD_NO_JIT;
                 FT_ATOMIC_STORE_UINT8_RELAXED(this_instr->op.code, desired);
-                // Need to re-dispatch so the warmup counter isn't off by one:
                 next_instr = this_instr;
                 DISPATCH_SAME_OPARG();
             }
         #endif
         }
 
-        tier1 op(_JIT, (--)) {
+        tier1 op(_JIT_BACKEDGE, (--)) {
         #ifdef _Py_TIER2
-            bool is_resume = this_instr->op.code == RESUME_CHECK_JIT;
-            _Py_BackoffCounter counter = this_instr[1].counter;
-            if ((backoff_counter_triggers(counter) &&
-                !IS_JIT_TRACING() &&
-                (this_instr->op.code == JUMP_BACKWARD_JIT || is_resume)) &&
-                next_instr->op.code != ENTER_EXECUTOR) {
-                /* Back up over EXTENDED_ARGs so executor is inserted at the correct place */
-                _Py_CODEUNIT *insert_exec_at = this_instr;
-                // gh-152192: count with a temporary. oparg must stay intact, it's passed to the tracer below
-                for (int tmp = oparg; tmp > 255; tmp >>= 8) {
-                    insert_exec_at--;
-                }
-                int succ = _PyJit_TryInitializeTracing(tstate, frame, this_instr, insert_exec_at,
-                    is_resume ? insert_exec_at : next_instr, stack_pointer, 0, NULL, oparg, NULL);
-                if (succ) {
-                    ENTER_TRACING();
-                }
-                else {
-                    this_instr[1].counter = restart_backoff_counter(counter);
-                }
-            }
-            else {
-                ADVANCE_ADAPTIVE_COUNTER(this_instr[1].counter);
-            }
+            PyCodeObject *code = _PyFrame_GetCode(frame);
+            uint32_t counter = _PyCode_GetJITCounter(code);
+            (void)_PyCode_WarmupJIT(code, counter, _Py_JIT_BACKEDGE_WARMUP);
         #endif
         }
 
@@ -3567,7 +3564,7 @@ dummy_func(
             unused/1 +
             _CHECK_PERIODIC +
             JUMP_BACKWARD_NO_INTERRUPT +
-            _JIT;
+            _JIT_BACKEDGE;
 
         pseudo(JUMP, (--)) = {
             JUMP_FORWARD,
@@ -3586,48 +3583,6 @@ dummy_func(
         pseudo(JUMP_IF_TRUE, (cond -- cond)) = [
             COPY, TO_BOOL, POP_JUMP_IF_TRUE,
         ];
-
-        tier1 inst(ENTER_EXECUTOR, (--)) {
-            #ifdef _Py_TIER2
-            PyCodeObject *code = _PyFrame_GetCode(frame);
-            _PyExecutorObject *executor = code->co_executors->executors[oparg & 255];
-            if (IS_JIT_TRACING()) {
-                int og_opcode = executor->vm_data.opcode;
-                int og_oparg = (oparg & ~255) | executor->vm_data.oparg;
-                next_instr = this_instr;
-                if (_PyJit_EnterExecutorShouldStopTracing(og_opcode)) {
-                    if (_PyOpcode_Caches[_PyOpcode_Deopt[og_opcode]]) {
-                        PAUSE_ADAPTIVE_COUNTER(this_instr[1].counter);
-                    }
-                    opcode = og_opcode;
-                    oparg = og_oparg;
-                    DISPATCH_GOTO_NON_TRACING();
-                }
-                goto stop_tracing;
-            }
-            assert(executor->vm_data.index == INSTR_OFFSET() - 1);
-            assert(executor->vm_data.code == code);
-            assert(executor->vm_data.valid);
-            assert(tstate->current_executor == NULL);
-            /* If the eval breaker is set, or instrumentation is needed, then stay in tier 1.
-             * This avoids any potentially infinite loops involving _RESUME_CHECK */
-            uintptr_t iversion = FT_ATOMIC_LOAD_UINTPTR_ACQUIRE(code->_co_instrumentation_version);
-            if (_Py_atomic_load_uintptr_relaxed(&tstate->eval_breaker) != iversion) {
-                opcode = executor->vm_data.opcode;
-                oparg = (oparg & ~255) | executor->vm_data.oparg;
-                next_instr = this_instr;
-                if (_PyOpcode_Caches[_PyOpcode_Deopt[opcode]]) {
-                    PAUSE_ADAPTIVE_COUNTER(this_instr[1].counter);
-                }
-                DISPATCH_GOTO();
-            }
-            assert(executor != tstate->interp->cold_executor);
-            tstate->jit_exit = NULL;
-            TIER1_TO_TIER2(executor);
-            #else
-            Py_FatalError("ENTER_EXECUTOR is not supported in this build");
-            #endif /* _Py_TIER2 */
-        }
 
         replaced op(_POP_JUMP_IF_FALSE, (cond -- )) {
             assert(PyStackRef_BoolCheck(cond));
@@ -3752,7 +3707,6 @@ dummy_func(
         }
 
         macro(GET_ITER) =
-            _RECORD_TOS_TYPE +
             _SPECIALIZE_GET_ITER +
             _GET_ITER;
 
@@ -3763,7 +3717,6 @@ dummy_func(
         }
 
         macro(GET_ITER_SELF) =
-            _RECORD_TOS_TYPE +
             unused/1 +
             _GUARD_ITERATOR +
             PUSH_NULL;
@@ -3779,7 +3732,6 @@ dummy_func(
         }
 
         macro(GET_ITER_VIRTUAL) =
-            _RECORD_TOS_TYPE +
             unused/1 +
             _GUARD_ITER_VIRTUAL +
             _PUSH_TAGGED_ZERO;
@@ -3831,7 +3783,7 @@ dummy_func(
             next = item;
         }
 
-        macro(FOR_ITER) = _SPECIALIZE_FOR_ITER + _RECORD_NOS_TYPE + _FOR_ITER;
+        macro(FOR_ITER) = _SPECIALIZE_FOR_ITER + _FOR_ITER;
 
         op(_FOR_ITER_TIER_TWO, (iter, null_or_index -- iter, null_or_index, next)) {
             _PyStackRef item = _PyForIter_VirtualIteratorNext(tstate, frame, iter, &null_or_index);
@@ -4127,7 +4079,6 @@ dummy_func(
         }
 
         macro(FOR_ITER_GEN) =
-            _RECORD_NOS_GEN_FUNC +
             unused/1 +
             _CHECK_PEP_523 +
             _FOR_ITER_GEN_FRAME +
@@ -4157,7 +4108,6 @@ dummy_func(
         }
 
         macro(LOAD_SPECIAL) =
-            _RECORD_TOS_TYPE +
             _INSERT_NULL +
             _LOAD_SPECIAL;
 
@@ -4249,7 +4199,6 @@ dummy_func(
 
         macro(LOAD_ATTR_METHOD_WITH_VALUES) =
             unused/1 +
-            _RECORD_TOS_TYPE +
             _GUARD_TYPE_VERSION +
             _CHECK_MANAGED_OBJECT_HAS_VALUES +
             unused/2 +
@@ -4268,7 +4217,6 @@ dummy_func(
 
         macro(LOAD_ATTR_METHOD_NO_DICT) =
             unused/1 +
-            _RECORD_TOS_TYPE +
             _GUARD_TYPE_VERSION +
             unused/2 +
             _LOAD_ATTR_METHOD_NO_DICT;
@@ -4283,7 +4231,6 @@ dummy_func(
 
         macro(LOAD_ATTR_NONDESCRIPTOR_WITH_VALUES) =
             unused/1 +
-            _RECORD_TOS_TYPE +
             _GUARD_TYPE_VERSION +
             _CHECK_MANAGED_OBJECT_HAS_VALUES +
             unused/2 +
@@ -4300,7 +4247,6 @@ dummy_func(
 
         macro(LOAD_ATTR_NONDESCRIPTOR_NO_DICT) =
             unused/1 +
-            _RECORD_TOS_TYPE +
             _GUARD_TYPE_VERSION +
             unused/2 +
             _LOAD_ATTR_NONDESCRIPTOR_NO_DICT;
@@ -4324,7 +4270,6 @@ dummy_func(
 
         macro(LOAD_ATTR_METHOD_LAZY_DICT) =
             unused/1 +
-            _RECORD_TOS_TYPE +
             _GUARD_TYPE_VERSION +
             _CHECK_ATTR_METHOD_LAZY_DICT +
             unused/1 +
@@ -4454,6 +4399,129 @@ dummy_func(
         macro(CALL) = _SPECIALIZE_CALL + unused/2 + _MAYBE_EXPAND_METHOD + _DO_CALL + _CHECK_PERIODIC_AT_END;
         macro(INSTRUMENTED_CALL) = unused/3 + _MAYBE_EXPAND_METHOD + _MONITOR_CALL + _DO_CALL + _CHECK_PERIODIC_AT_END;
 
+        tier2 op(_CALL_TIER_TWO, (callable, self_or_null, args[oparg] -- res)) {
+            int total_args = oparg;
+            _PyStackRef *arguments = args;
+            if (!PyStackRef_IsNull(self_or_null)) {
+                arguments--;
+                total_args++;
+            }
+            else if (PyStackRef_TYPE(callable) == &PyMethod_Type) {
+                PyObject *callable_o = PyStackRef_AsPyObjectBorrow(callable);
+                self_or_null = PyStackRef_FromPyObjectNew(((PyMethodObject *)callable_o)->im_self);
+                arguments--;
+                arguments[0] = self_or_null;
+                total_args++;
+                _PyStackRef temp = callable;
+                callable = PyStackRef_FromPyObjectNew(((PyMethodObject *)callable_o)->im_func);
+                PyStackRef_CLOSE(temp);
+            }
+            PyObject *callable_o = PyStackRef_AsPyObjectBorrow(callable);
+            PyObject *res_o;
+            if (Py_TYPE(callable_o) == &PyFunction_Type &&
+                !IS_PEP523_HOOKED(tstate) &&
+                ((PyFunctionObject *)callable_o)->vectorcall == _PyFunction_Vectorcall)
+            {
+                PyCodeObject *code = (PyCodeObject *)PyFunction_GET_CODE(callable_o);
+                _PyInterpreterFrame *new_frame;
+                if ((code->co_flags & (CO_OPTIMIZED | CO_VARARGS | CO_VARKEYWORDS)) == CO_OPTIMIZED &&
+                    code->co_kwonlyargcount == 0 && code->co_argcount == total_args &&
+                    _PyThreadState_HasStackSpace(tstate, code->co_framesize))
+                {
+                    // Use the same argument setup as CALL_PY_EXACT_ARGS.
+                    new_frame = _PyFrame_PushUnchecked(tstate, callable, total_args, frame);
+                    for (int i = 0; i < total_args; i++) {
+                        new_frame->localsplus[i] = arguments[i];
+                    }
+                }
+                else {
+                    PyObject *locals = code->co_flags & CO_OPTIMIZED ? NULL : Py_NewRef(PyFunction_GET_GLOBALS(callable_o));
+                    new_frame = _PyEvalFramePushAndInit(tstate, callable, locals, arguments, total_args, NULL, frame);
+                }
+                INPUTS_DEAD();
+                SYNC_SP();
+                if (new_frame == NULL) {
+                    ERROR_NO_POP();
+                }
+                res_o = _PyEval_EvalFrameDefault(tstate, new_frame, 0);
+                LOAD_SP();
+                if (res_o == NULL) {
+                    ERROR_NO_POP();
+                }
+            }
+            else {
+                res_o = _Py_VectorCall_StackRefSteal(callable, arguments, total_args, PyStackRef_NULL);
+                INPUTS_DEAD();
+                SYNC_SP();
+                if (res_o == NULL) {
+                    ERROR_NO_POP();
+                }
+            }
+            res = PyStackRef_FromPyObjectSteal(res_o);
+        }
+
+        tier2 op(_CALL_INIT_TIER_TWO, (callable, self_or_null, args[oparg] -- res)) {
+            assert(PyStackRef_IsNull(self_or_null));
+            PyObject *res_o = _Py_VectorCall_StackRefSteal(callable, args, oparg, PyStackRef_NULL);
+            INPUTS_DEAD();
+            SYNC_SP();
+            if (res_o == NULL) {
+                ERROR_NO_POP();
+            }
+            res = PyStackRef_FromPyObjectSteal(res_o);
+        }
+
+        tier2 op(_CALL_KW_TIER_TWO, (callable, self_or_null, args[oparg], kwnames -- res)) {
+            int total_args = oparg;
+            _PyStackRef *arguments = args;
+            if (!PyStackRef_IsNull(self_or_null)) {
+                arguments--;
+                total_args++;
+            }
+            else if (PyStackRef_TYPE(callable) == &PyMethod_Type) {
+                PyObject *callable_o = PyStackRef_AsPyObjectBorrow(callable);
+                self_or_null = PyStackRef_FromPyObjectNew(((PyMethodObject *)callable_o)->im_self);
+                arguments--;
+                arguments[0] = self_or_null;
+                total_args++;
+                _PyStackRef temp = callable;
+                callable = PyStackRef_FromPyObjectNew(((PyMethodObject *)callable_o)->im_func);
+                PyStackRef_CLOSE(temp);
+            }
+            PyObject *callable_o = PyStackRef_AsPyObjectBorrow(callable);
+            PyObject *kwnames_o = PyStackRef_AsPyObjectBorrow(kwnames);
+            int positional_args = total_args - (int)PyTuple_GET_SIZE(kwnames_o);
+            PyObject *res_o;
+            if (Py_TYPE(callable_o) == &PyFunction_Type &&
+                !IS_PEP523_HOOKED(tstate) &&
+                ((PyFunctionObject *)callable_o)->vectorcall == _PyFunction_Vectorcall)
+            {
+                int code_flags = ((PyCodeObject *)PyFunction_GET_CODE(callable_o))->co_flags;
+                PyObject *locals = code_flags & CO_OPTIMIZED ? NULL : Py_NewRef(PyFunction_GET_GLOBALS(callable_o));
+                _PyInterpreterFrame *new_frame = _PyEvalFramePushAndInit(tstate, callable, locals, arguments, positional_args, kwnames_o, frame);
+                PyStackRef_CLOSE(kwnames);
+                INPUTS_DEAD();
+                SYNC_SP();
+                if (new_frame == NULL) {
+                    ERROR_NO_POP();
+                }
+                res_o = _PyEval_EvalFrameDefault(tstate, new_frame, 0);
+                LOAD_SP();
+                if (res_o == NULL) {
+                    ERROR_NO_POP();
+                }
+            }
+            else {
+                res_o = _Py_VectorCall_StackRefSteal(callable, arguments, total_args, kwnames);
+                INPUTS_DEAD();
+                SYNC_SP();
+                if (res_o == NULL) {
+                    ERROR_NO_POP();
+                }
+            }
+            res = PyStackRef_FromPyObjectSteal(res_o);
+        }
+
         op(_PY_FRAME_GENERAL, (callable, self_or_null, args[oparg] -- new_frame)) {
             PyObject *callable_o = PyStackRef_AsPyObjectBorrow(callable);
 
@@ -4493,7 +4561,6 @@ dummy_func(
         }
 
         macro(CALL_PY_GENERAL) =
-            _RECORD_CALLABLE +
             unused/1 + // Skip over the counter
             _CHECK_PEP_523 +
             _CHECK_FUNCTION_VERSION +
@@ -4524,7 +4591,6 @@ dummy_func(
         }
 
         macro(CALL_BOUND_METHOD_GENERAL) =
-            _RECORD_BOUND_METHOD +
             unused/1 + // Skip over the counter
             _CHECK_PEP_523 +
             _CHECK_METHOD_VERSION +
@@ -4564,7 +4630,6 @@ dummy_func(
         }
 
         macro(CALL_NON_PY_GENERAL) =
-            _RECORD_CALLABLE +
             unused/1 + // Skip over the counter
             unused/2 +
             _CHECK_IS_NOT_PY_CALLABLE +
@@ -4641,7 +4706,6 @@ dummy_func(
         }
 
         macro(CALL_BOUND_METHOD_EXACT_ARGS) =
-            _RECORD_BOUND_METHOD +
             unused/1 + // Skip over the counter
             _CHECK_PEP_523 +
             _CHECK_CALL_BOUND_METHOD_EXACT_ARGS +
@@ -4656,7 +4720,6 @@ dummy_func(
             _PUSH_FRAME;
 
         macro(CALL_PY_EXACT_ARGS) =
-            _RECORD_CALLABLE +
             unused/1 + // Skip over the counter
             _CHECK_PEP_523 +
             _CHECK_FUNCTION_VERSION +
@@ -4812,7 +4875,6 @@ dummy_func(
         }
 
         macro(CALL_ALLOC_AND_ENTER_INIT) =
-            _RECORD_CALLABLE +
             unused/1 +
             _CHECK_PEP_523 +
             _CHECK_OBJECT +
@@ -4859,7 +4921,6 @@ dummy_func(
         }
 
         macro(CALL_BUILTIN_CLASS) =
-            _RECORD_CALLABLE +
             unused/1 +
             unused/2 +
             _GUARD_CALLABLE_BUILTIN_CLASS +
@@ -4902,7 +4963,6 @@ dummy_func(
         }
 
         macro(CALL_BUILTIN_O) =
-            _RECORD_CALLABLE +
             unused/1 +
             unused/2 +
             _GUARD_CALLABLE_BUILTIN_O +
@@ -4941,7 +5001,6 @@ dummy_func(
         }
 
         macro(CALL_BUILTIN_FAST) =
-            _RECORD_CALLABLE +
             unused/1 +
             unused/2 +
             _GUARD_CALLABLE_BUILTIN_FAST +
@@ -4975,7 +5034,6 @@ dummy_func(
         }
 
         macro(CALL_BUILTIN_FAST_WITH_KEYWORDS) =
-            _RECORD_CALLABLE +
             unused/1 +
             unused/2 +
             _GUARD_CALLABLE_BUILTIN_FAST_WITH_KEYWORDS +
@@ -5147,7 +5205,6 @@ dummy_func(
         }
 
         macro(CALL_METHOD_DESCRIPTOR_O) =
-            _RECORD_CALLABLE +
             unused/1 +
             unused/2 +
             _GUARD_CALLABLE_METHOD_DESCRIPTOR_O +
@@ -5223,7 +5280,6 @@ dummy_func(
         }
 
         macro(CALL_METHOD_DESCRIPTOR_FAST_WITH_KEYWORDS) =
-            _RECORD_CALLABLE +
             unused/1 +
             unused/2 +
             _GUARD_CALLABLE_METHOD_DESCRIPTOR_FAST_WITH_KEYWORDS +
@@ -5290,7 +5346,6 @@ dummy_func(
         }
 
         macro(CALL_METHOD_DESCRIPTOR_NOARGS) =
-            _RECORD_CALLABLE +
             unused/1 +
             unused/2 +
             _GUARD_CALLABLE_METHOD_DESCRIPTOR_NOARGS +
@@ -5505,7 +5560,6 @@ dummy_func(
         }
 
         macro(CALL_KW_PY) =
-            _RECORD_CALLABLE_KW +
             unused/1 + // Skip over the counter
             _CHECK_PEP_523 +
             _CHECK_FUNCTION_VERSION_KW +
@@ -5536,7 +5590,6 @@ dummy_func(
         }
 
         macro(CALL_KW_BOUND_METHOD) =
-            _RECORD_CALLABLE_KW +
             unused/1 + // Skip over the counter
             _CHECK_PEP_523 +
             _CHECK_METHOD_VERSION_KW +
@@ -5757,7 +5810,6 @@ dummy_func(
         }
 
         macro(CALL_EX_PY) =
-            _RECORD_4OS +
             unused/1 +
             _CHECK_PEP_523 +
             _MAKE_CALLARGS_A_TUPLE +
@@ -5933,7 +5985,7 @@ dummy_func(
             DEAD(rhs);
         }
 
-        macro(BINARY_OP) = _SPECIALIZE_BINARY_OP + _RECORD_TOS_TYPE + _RECORD_NOS_TYPE + unused/4 + _BINARY_OP + POP_TOP + POP_TOP;
+        macro(BINARY_OP) = _SPECIALIZE_BINARY_OP + unused/4 + _BINARY_OP + POP_TOP + POP_TOP;
 
         pure replicate(2:4) inst(SWAP, (bottom, unused[oparg-2], top --
                     bottom, unused[oparg-2], top)) {
@@ -6117,12 +6169,12 @@ dummy_func(
             AT_END_EXIT_IF(is_none);
         }
 
-        op(_JUMP_TO_TOP, (--)) {
+        op(_JUMP, (--)) {
             JUMP_TO_JUMP_TARGET();
         }
 
-        tier2 op(_SET_IP, (instr_ptr/4 --)) {
-            frame->instr_ptr = (_Py_CODEUNIT *)instr_ptr;
+        tier2 op(_SET_IP, (offset/2 --)) {
+            frame->instr_ptr = _PyFrame_GetBytecode(frame) + offset;
         }
 
         tier2 op(_CHECK_STACK_SPACE_OPERAND, (framesize/2 --)) {
@@ -6139,47 +6191,43 @@ dummy_func(
             #endif
         }
 
-        tier2 op(_EXIT_TRACE, (exit_p/4 --)) {
-            _PyExitData *exit = (_PyExitData *)exit_p;
+        tier2 op(_EXIT, (offset/2 --)) {
+            _Py_CODEUNIT *target;
+            if (frame->owner == FRAME_OWNED_BY_INTERPRETER) {
+                target = _Py_INTERPRETER_TRAMPOLINE_INSTRUCTIONS_PTR;
+            }
+            else {
+                target = _PyFrame_GetBytecode(frame) + offset;
+            }
         #if defined(Py_DEBUG) && !defined(_Py_JIT)
-            const _Py_CODEUNIT *target = ((frame->owner == FRAME_OWNED_BY_INTERPRETER)
-                ? _Py_INTERPRETER_TRAMPOLINE_INSTRUCTIONS_PTR : _PyFrame_GetBytecode(frame))
-                + exit->target;
             OPT_HIST(trace_uop_execution_counter, trace_run_length_hist);
             if (frame->lltrace >= 3) {
-                printf("SIDE EXIT: [UOp ");
+                printf("EXIT: [UOp ");
                 _PyUOpPrint(&next_uop[-1]);
-                printf(", exit %tu, temp %d, target %d -> %s, is_control_flow %d]\n",
-                    exit - current_executor->exits, exit->temperature.value_and_backoff,
-                    (int)(target - _PyFrame_GetBytecode(frame)),
-                    _PyOpcode_OpName[target->op.code], exit->is_control_flow);
+                printf(", target %d -> %s]\n", offset, _PyOpcode_OpName[target->op.code]);
             }
         #endif
-            tstate->jit_exit = exit;
-            TIER2_TO_TIER2(exit->executor);
+            SYNC_SP();
+            GOTO_TIER_ONE(target);
+            Py_UNREACHABLE();
         }
 
-        tier2 op(_DYNAMIC_EXIT, (exit_p/4 --)) {
+        tier2 op(_DYNAMIC_EXIT, (--)) {
     #if defined(Py_DEBUG) && !defined(_Py_JIT)
-            _PyExitData *exit = (_PyExitData *)exit_p;
             _Py_CODEUNIT *target = frame->instr_ptr;
             OPT_HIST(trace_uop_execution_counter, trace_run_length_hist);
             if (frame->lltrace >= 3) {
                 printf("DYNAMIC EXIT: [UOp ");
                 _PyUOpPrint(&next_uop[-1]);
-                printf(", exit %tu, temp %d, target %d -> %s]\n",
-                    exit - current_executor->exits, exit->temperature.value_and_backoff,
-                    (int)(target - _PyFrame_GetBytecode(frame)),
-                    _PyOpcode_OpName[target->op.code]);
+                int offset = (int)(target - _PyFrame_GetBytecode(frame));
+                printf(", target %d -> %s]\n", offset, _PyOpcode_OpName[target->op.code]);
             }
     #endif
-            // Disabled for now (gh-139109) as it slows down dynamic code tremendously.
-            // Compile and jump to the cold dynamic executors in the future.
             GOTO_TIER_ONE(frame->instr_ptr);
         }
 
         tier2 op(_CHECK_VALIDITY, (--)) {
-            DEOPT_IF(!current_executor->vm_data.valid);
+            DEOPT_IF(!_PyExecutor_IsValid(current_executor));
         }
 
         tier2 pure op(_LOAD_CONST_INLINE, (ptr/4 -- value)) {
@@ -6201,18 +6249,8 @@ dummy_func(
 #ifndef _Py_JIT
             assert(current_executor == (_PyExecutorObject*)executor);
 #endif
-            assert(tstate->jit_exit == NULL || tstate->jit_exit->executor == current_executor);
             tstate->current_executor = (PyObject *)current_executor;
-            if (!current_executor->vm_data.valid) {
-                assert(tstate->jit_exit->executor == current_executor);
-                assert(tstate->current_executor == executor);
-                _PyExecutor_ClearExit(tstate->jit_exit);
-                DEOPT_IF(true);
-            }
-        }
-
-        tier2 op(_MAKE_WARM, (--)) {
-            current_executor->vm_data.cold = false;
+            DEOPT_IF(!_PyExecutor_IsValid(current_executor));
         }
 
         tier2 op(_FATAL_ERROR, (--)) {
@@ -6245,8 +6283,8 @@ dummy_func(
         tier2 op(_SPILL_OR_RELOAD, (--)) {
         }
 
-        /* Progress is guaranteed if we DEOPT on the eval breaker, because
-         * ENTER_EXECUTOR will not re-enter tier 2 with the eval breaker set. */
+        // Frame entry does not enter tier 2 while the eval breaker is set, so
+        // deoptimization always makes progress.
         tier2 op(_TIER2_RESUME_CHECK, (--)) {
 #if defined(__EMSCRIPTEN__)
             HANDLE_PENDING_AND_DEOPT_IF(_Py_emscripten_signal_clock == 0);
@@ -6255,190 +6293,6 @@ dummy_func(
             uintptr_t iversion = FT_ATOMIC_LOAD_UINTPTR_ACQUIRE(_PyFrame_GetCode(frame)->_co_instrumentation_version);
             uintptr_t eval_breaker = _Py_atomic_load_uintptr_relaxed(&tstate->eval_breaker);
             HANDLE_PENDING_AND_DEOPT_IF(eval_breaker != iversion);
-        }
-
-        tier2 op(_COLD_EXIT, ( -- )) {
-            _PyExitData *exit = tstate->jit_exit;
-            assert(exit != NULL);
-            assert(frame->owner < FRAME_OWNED_BY_INTERPRETER);
-            _Py_CODEUNIT *target = _PyFrame_GetBytecode(frame) + exit->target;
-            _Py_BackoffCounter temperature = exit->temperature;
-            _PyExecutorObject *executor;
-            if (target->op.code == ENTER_EXECUTOR) {
-                PyCodeObject *code = _PyFrame_GetCode(frame);
-                executor = code->co_executors->executors[target->op.arg];
-                if (executor == _PyExecutor_FromExit(exit)) {
-                    _Py_ExecutorDetach(executor);
-                    GOTO_TIER_ONE(target);
-                }
-                Py_INCREF(executor);
-                assert(tstate->jit_exit == exit);
-                exit->executor = executor;
-                TIER2_TO_TIER2(exit->executor);
-            }
-            else {
-                SYNC_SP();
-                if (!backoff_counter_triggers(temperature)) {
-                    exit->temperature = advance_backoff_counter(temperature);
-                    GOTO_TIER_ONE(target);
-                }
-                _PyExecutorObject *previous_executor = _PyExecutor_FromExit(exit);
-                assert(tstate->current_executor == (PyObject *)previous_executor);
-                // For control-flow guards, we don't want to increase the chain depth, as those don't actually
-                // represent deopts but rather just normal programs!
-                int chain_depth = previous_executor->vm_data.chain_depth + !exit->is_control_flow;
-                // Note: it's safe to use target->op.arg here instead of the oparg given by EXTENDED_ARG.
-                // The invariant in the optimizer is the deopt target always points back to the first EXTENDED_ARG.
-                // So setting it to anything else is wrong.
-                int succ = _PyJit_TryInitializeTracing(tstate, frame, target, target, target, stack_pointer, chain_depth, exit, target->op.arg, previous_executor);
-                exit->temperature = restart_backoff_counter(exit->temperature);
-                if (succ) {
-                    GOTO_TIER_ONE_CONTINUE_TRACING(target);
-                }
-                GOTO_TIER_ONE(target);
-                Py_UNREACHABLE();
-            }
-        }
-
-        tier2 op(_COLD_DYNAMIC_EXIT, ( -- )) {
-            SYNC_SP();
-            // TODO (gh-139109): This should be similar to _COLD_EXIT in the future.
-            _Py_CODEUNIT *target = frame->instr_ptr;
-            GOTO_TIER_ONE(target);
-            Py_UNREACHABLE();
-        }
-
-        tier2 op(_GUARD_CODE_VERSION__PUSH_FRAME, (version/2 -- )) {
-            PyObject *code = PyStackRef_AsPyObjectBorrow(frame->f_executable);
-            assert(PyCode_Check(code));
-            if (((PyCodeObject *)code)->co_version != version) {
-                EXIT_IF(true);
-            }
-        }
-
-        tier2 op(_GUARD_CODE_VERSION_YIELD_VALUE, (version/2 -- )) {
-            PyObject *code = PyStackRef_AsPyObjectBorrow(frame->f_executable);
-            assert(PyCode_Check(code));
-            if (((PyCodeObject *)code)->co_version != version) {
-                frame->instr_ptr += 1 + INLINE_CACHE_ENTRIES_SEND;
-                EXIT_IF(true);
-            }
-        }
-
-        tier2 op(_GUARD_CODE_VERSION_RETURN_VALUE, (version/2 -- )) {
-            PyObject *code = PyStackRef_AsPyObjectBorrow(frame->f_executable);
-            assert(PyCode_Check(code));
-            if (((PyCodeObject *)code)->co_version != version) {
-                frame->instr_ptr += frame->return_offset;
-                EXIT_IF(true);
-            }
-        }
-
-        tier2 op(_GUARD_CODE_VERSION_RETURN_GENERATOR, (version/2 -- )) {
-            PyObject *code = PyStackRef_AsPyObjectBorrow(frame->f_executable);
-            assert(PyCode_Check(code));
-            if (((PyCodeObject *)code)->co_version != version) {
-                frame->instr_ptr += frame->return_offset;
-                EXIT_IF(true);
-            }
-        }
-
-        tier2 op(_GUARD_IP__PUSH_FRAME, (ip/4 --)) {
-            _Py_CODEUNIT *target = frame->instr_ptr;
-            if (target != (_Py_CODEUNIT *)ip) {
-                EXIT_IF(true);
-            }
-        }
-
-        tier2 op(_GUARD_IP_YIELD_VALUE, (ip/4 --)) {
-            _Py_CODEUNIT *target = frame->instr_ptr + 1 + INLINE_CACHE_ENTRIES_SEND;
-            if (target != (_Py_CODEUNIT *)ip) {
-                frame->instr_ptr += 1 + INLINE_CACHE_ENTRIES_SEND;
-                EXIT_IF(true);
-            }
-        }
-
-        tier2 op(_GUARD_IP_RETURN_VALUE, (ip/4 --)) {
-            _Py_CODEUNIT *target = frame->instr_ptr + frame->return_offset;
-            if (target != (_Py_CODEUNIT *)ip) {
-                frame->instr_ptr += frame->return_offset;
-                EXIT_IF(true);
-            }
-        }
-
-        tier2 op(_GUARD_IP_RETURN_GENERATOR, (ip/4 --)) {
-            _Py_CODEUNIT *target = frame->instr_ptr + frame->return_offset;
-            if (target != (_Py_CODEUNIT *)ip) {
-                frame->instr_ptr += frame->return_offset;
-                EXIT_IF(true);
-            }
-        }
-
-        /* Record ops for jit tracer.
-         *
-         * NOTE: These uops are NOPs for normal evaluation.
-         * They are only executed during trace recording */
-
-        tier2 op(_RECORD_TOS, (tos -- tos)) {
-            RECORD_VALUE(PyStackRef_AsPyObjectBorrow(tos));
-        }
-
-        tier2 op(_RECORD_TOS_TYPE, (tos -- tos)) {
-            RECORD_VALUE(Py_TYPE(PyStackRef_AsPyObjectBorrow(tos)));
-        }
-
-        tier2 op(_RECORD_NOS, (nos, tos -- nos, tos)) {
-            RECORD_VALUE(PyStackRef_AsPyObjectBorrow(nos));
-        }
-
-        tier2 op(_RECORD_NOS_TYPE, (nos, tos -- nos, tos)) {
-            RECORD_VALUE(Py_TYPE(PyStackRef_AsPyObjectBorrow(nos)));
-        }
-
-        tier2 op(_RECORD_NOS_GEN_FUNC, (nos, tos -- nos, tos)) {
-            PyObject *obj = PyStackRef_AsPyObjectBorrow(nos);
-            if (PyGen_Check(obj)) {
-                PyGenObject *gen = (PyGenObject *)obj;
-                _PyStackRef func = gen->gi_iframe.f_funcobj;
-                if (!PyStackRef_IsNull(func)) {
-                    RECORD_VALUE(PyStackRef_AsPyObjectBorrow(func));
-                }
-            }
-        }
-
-        tier2 op(_RECORD_3OS_GEN_FUNC, (gen, nos, tos -- gen, nos, tos)) {
-            PyObject *obj = PyStackRef_AsPyObjectBorrow(gen);
-            if (PyGen_Check(obj)) {
-                PyGenObject *gen_obj = (PyGenObject *)obj;
-                _PyStackRef func = gen_obj->gi_iframe.f_funcobj;
-                if (!PyStackRef_IsNull(func)) {
-                    RECORD_VALUE(PyStackRef_AsPyObjectBorrow(func));
-                }
-            }
-        }
-
-        tier2 op(_RECORD_4OS, (value, _3os, nos, tos -- value, _3os, nos, tos)) {
-            RECORD_VALUE(PyStackRef_AsPyObjectBorrow(value));
-        }
-
-        tier2 op(_RECORD_CALLABLE, (func, self, args[oparg] -- func, self, args[oparg])) {
-            RECORD_VALUE(PyStackRef_AsPyObjectBorrow(func));
-        }
-
-        tier2 op(_RECORD_CALLABLE_KW, (func, self, args[oparg], kwnames -- func, self, args[oparg], kwnames)) {
-            RECORD_VALUE(PyStackRef_AsPyObjectBorrow(func));
-        }
-
-        tier2 op(_RECORD_BOUND_METHOD, (callable, self, args[oparg] -- callable, self, args[oparg])) {
-            PyObject *callable_o = PyStackRef_AsPyObjectBorrow(callable);
-            if (Py_TYPE(callable_o) == &PyMethod_Type) {
-                RECORD_VALUE(callable_o);
-            }
-        }
-
-        /* Inserted by the JIT tracer. Never executed. */
-        tier2 op(_RECORD_CODE, ( -- )) {
-            RECORD_VALUE(NULL);
         }
 
         label(pop_2_error) {
@@ -6465,7 +6319,6 @@ dummy_func(
             assert(_PyErr_Occurred(tstate));
 #endif
             SAVE_STACK();
-            STOP_TRACING();
             RELOAD_STACK();
 
             /* Log traceback info. */
@@ -6481,7 +6334,6 @@ dummy_func(
         }
 
         spilled label(exception_unwind) {
-            STOP_TRACING();
             /* We can't use frame->instr_ptr here, as RERAISE may have set it */
             int offset = INSTR_OFFSET()-1;
             int level, handler, lasti;
@@ -6593,84 +6445,63 @@ dummy_func(
             caller loses its exception */
             assert(!_PyErr_Occurred(tstate));
         #endif
+            goto dispatch_frame;
+        }
+
+        spilled label(dispatch_frame) {
             RELOAD_STACK();
 #if _Py_TAIL_CALL_INTERP
             int opcode;
 #endif
+#ifdef _Py_TIER2
+            bool at_entry = tstate->interp->jit && next_instr == _PyFrame_GetBytecode(frame);
+#ifdef Py_GIL_DISABLED
+            at_entry = at_entry && frame->tlbc_index == ((_PyThreadStateImpl *)tstate)->tlbc_index;
+#endif
+            if (at_entry) {
+                PyCodeObject *code = _PyFrame_GetCode(frame);
+#ifdef Py_GIL_DISABLED
+                _PyExecutorObject *executor = (_PyExecutorObject *)_Py_XGetRef((PyObject **)&code->co_executor);
+#else
+                _PyExecutorObject *executor = (_PyExecutorObject *)Py_XNewRef(_PyCode_GetExecutor(code));
+#endif
+                if (executor == NULL) {
+                    uint32_t counter = _PyCode_GetJITCounter(code);
+                    if (!_PyCode_WarmupJIT(code, counter, _Py_JIT_ENTRY_WARMUP)) {
+                        DISPATCH();
+                    }
+                }
+                uintptr_t eval_breaker = _Py_atomic_load_uintptr_relaxed(&tstate->eval_breaker);
+                uintptr_t instrumentation_version = FT_ATOMIC_LOAD_UINTPTR_ACQUIRE(code->_co_instrumentation_version);
+                bool events_clear = eval_breaker == instrumentation_version;
+#if defined(__EMSCRIPTEN__)
+                events_clear = events_clear && _Py_emscripten_signal_clock != 0;
+#endif
+                if (!events_clear) {
+                    Py_XDECREF(executor);
+                    DISPATCH();
+                }
+                if (executor != NULL) {
+                    TIER1_TO_TIER2(executor);
+                }
+                int optimized = _PyOptimizer_Optimize(frame, &executor);
+                if (optimized < 0) {
+                    JUMP_TO_LABEL(exit_unwind);
+                }
+                if (optimized) {
+                    TIER1_TO_TIER2(executor);
+                }
+#if !defined(__EMSCRIPTEN__)
+                if (next_instr->op.code == RESUME_CHECK) {
+                    // RESUME_CHECK would only repeat the checks above.
+                    assert(_PyOpcode_Caches[RESUME] == 1);
+                    next_instr += 2;
+                }
+#endif
+            }
+#endif
             DISPATCH();
         }
-
-        inst(TRACE_RECORD, (--)) {
-#if _Py_TIER2
-            assert(IS_JIT_TRACING());
-            next_instr = this_instr;
-            frame->instr_ptr = prev_instr;
-            opcode = next_instr->op.code;
-            bool stop_tracing = (
-                opcode == WITH_EXCEPT_START ||
-                opcode == RERAISE ||
-                opcode == CLEANUP_THROW ||
-                opcode == PUSH_EXC_INFO ||
-                opcode == INTERPRETER_EXIT ||
-                (opcode >= MIN_INSTRUMENTED_OPCODE && opcode != ENTER_EXECUTOR)
-            );
-            _PyThreadStateImpl *_tstate = (_PyThreadStateImpl *)tstate;
-            _PyJitTracerState *tracer = _tstate->jit_tracer_state;
-            assert(tracer != NULL);
-            int full = !_PyJit_translate_single_bytecode_to_trace(tstate, frame, next_instr, stop_tracing ? _DEOPT : 0);
-            if (full) {
-                LEAVE_TRACING();
-                int err = stop_tracing_and_jit(tstate, frame);
-                ERROR_IF(err < 0);
-                DISPATCH();
-            }
-            for (int i = 0; i < tracer->prev_state.recorded_count; i++) {
-                Py_CLEAR(tracer->prev_state.recorded_values[i]);
-            }
-            tracer->prev_state.recorded_count = 0;
-            tracer->prev_state.instr = next_instr;
-            PyObject *prev_code = PyStackRef_AsPyObjectBorrow(frame->f_executable);
-            if (tracer->prev_state.instr_code != (PyCodeObject *)prev_code) {
-                Py_SETREF(tracer->prev_state.instr_code, (PyCodeObject*)Py_NewRef((prev_code)));
-            }
-
-            tracer->prev_state.instr_frame = frame;
-            tracer->prev_state.instr_oparg = oparg;
-            tracer->prev_state.instr_stacklevel = PyStackRef_IsNone(frame->f_executable) ? 2 : STACK_LEVEL();
-            if (_PyOpcode_Caches[_PyOpcode_Deopt[opcode]]
-                // Branch opcodes use the cache for branch history, not
-                // specialization counters.  Don't reset it.
-                && !IS_CONDITIONAL_JUMP_OPCODE(opcode)) {
-                (&next_instr[1])->counter = trigger_backoff_counter();
-            }
-
-            const _PyOpcodeRecordEntry *record_entry = &_PyOpcode_RecordEntries[opcode];
-            for (int i = 0; i < record_entry->count; i++) {
-                _Py_RecordFuncPtr doesnt_escape = _PyOpcode_RecordFunctions[record_entry->indices[i]];
-                doesnt_escape(frame, stack_pointer, oparg, &tracer->prev_state.recorded_values[i]);
-            }
-            tracer->prev_state.recorded_count = record_entry->count;
-            DISPATCH_GOTO_NON_TRACING();
-#else
-            (void)prev_instr;
-            Py_FatalError("JIT instruction executed in non-jit build.");
-#endif
-        }
-
-        label(stop_tracing) {
-#if _Py_TIER2
-            assert(IS_JIT_TRACING());
-            int opcode = next_instr->op.code;
-            _PyJit_translate_single_bytecode_to_trace(tstate, frame, NULL, _EXIT_TRACE);
-            LEAVE_TRACING();
-            int err = stop_tracing_and_jit(tstate, frame);
-            ERROR_IF(err < 0);
-            DISPATCH_GOTO_NON_TRACING();
-#else
-            Py_FatalError("JIT label executed in non-jit build.");
-#endif
-        }
-
 
 // END BYTECODES //
 
@@ -6680,6 +6511,7 @@ dummy_func(
  exception_unwind:
  exit_unwind:
  exit_unwind_notrace:
+ dispatch_frame:
  handle_eval_breaker:
  resume_frame:
  start_frame:

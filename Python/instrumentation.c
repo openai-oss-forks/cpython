@@ -2,7 +2,7 @@
 #include "pycore_bitutils.h"      // _Py_popcount32()
 #include "pycore_call.h"          // _PyObject_VectorcallTstate()
 #include "pycore_ceval.h"         // _PY_EVAL_EVENTS_BITS
-#include "pycore_code.h"          // _PyCode_Clear_Executors()
+#include "pycore_code.h"          // _PyCode_ClearExecutor()
 #include "pycore_critical_section.h" // _Py_CRITICAL_SECTION_ASSERT_OBJECT_LOCKED()
 #include "pycore_frame.h"         // PyFrameObject
 #include "pycore_interpframe.h"   // _PyFrame_GetBytecode()
@@ -196,7 +196,7 @@ is_instrumented(int opcode)
 {
     assert(opcode != 0);
     assert(opcode != RESERVED);
-    return opcode < ENTER_EXECUTOR && opcode >= MIN_INSTRUMENTED_OPCODE;
+    return opcode >= MIN_INSTRUMENTED_OPCODE && opcode <= INSTRUMENTED_LINE;
 }
 
 #ifndef NDEBUG
@@ -576,7 +576,6 @@ sanity_check_instrumentation(PyCodeObject *code)
             CHECK(opcode != END_FOR);
             CHECK(opcode != RESUME);
             CHECK(opcode != RESUME_CHECK);
-            CHECK(opcode != RESUME_CHECK_JIT);
             CHECK(opcode != INSTRUMENTED_RESUME);
             if (!is_instrumented(opcode)) {
                 CHECK(_PyOpcode_Deopt[opcode] == opcode);
@@ -633,7 +632,7 @@ sanity_check_instrumentation(PyCodeObject *code)
 
 #endif
 
-/* Get the underlying code unit, stripping instrumentation and ENTER_EXECUTOR */
+// Get the underlying code unit, stripping instrumentation.
 _Py_CODEUNIT
 _Py_GetBaseCodeUnit(PyCodeObject *code, int i)
 {
@@ -643,14 +642,6 @@ _Py_GetBaseCodeUnit(PyCodeObject *code, int i)
     int opcode = inst.op.code;
     if (opcode < MIN_INSTRUMENTED_OPCODE) {
         inst.op.code = _PyOpcode_Deopt[opcode];
-        assert(inst.op.code < MIN_SPECIALIZED_OPCODE);
-        return inst;
-    }
-    if (opcode == ENTER_EXECUTOR) {
-        _PyExecutorObject *exec = code->co_executors->executors[inst.op.arg];
-        opcode = _PyOpcode_Deopt[exec->vm_data.opcode];
-        inst.op.code = opcode;
-        inst.op.arg = exec->vm_data.oparg;
         assert(inst.op.code < MIN_SPECIALIZED_OPCODE);
         return inst;
     }
@@ -683,7 +674,6 @@ de_instrument(PyCodeObject *code, _Py_CODEUNIT *bytecode, _PyCoMonitoringData *m
     _Py_CODEUNIT *instr = &bytecode[i];
     uint8_t *opcode_ptr = &instr->op.code;
     int opcode = *opcode_ptr;
-    assert(opcode != ENTER_EXECUTOR);
     if (opcode == INSTRUMENTED_LINE) {
         opcode_ptr = get_original_opcode_ptr(monitoring->lines, i);
         opcode = *opcode_ptr;
@@ -1494,7 +1484,6 @@ initialize_tools(PyCodeObject *code)
     for (int i = 0; i < code_len; i++) {
         _Py_CODEUNIT *instr = &_PyCode_CODE(code)[i];
         int opcode = instr->op.code;
-        assert(opcode != ENTER_EXECUTOR);
         if (opcode == INSTRUMENTED_LINE) {
             opcode = _PyCode_GetOriginalOpcode(code->_co_monitoring->lines, i);
         }
@@ -1811,8 +1800,8 @@ force_instrument_lock_held(PyCodeObject *code, PyInterpreterState *interp)
     ASSERT_WORLD_STOPPED_OR_LOCKED(code);
 
 #ifdef _Py_TIER2
-    if (code->co_executors != NULL) {
-        _PyCode_Clear_Executors(code);
+    if (_PyCode_HAS_EXECUTOR(code)) {
+        _PyCode_ClearExecutor(code);
     }
     _Py_Executors_InvalidateDependency(interp, code, 1);
 #endif
@@ -1824,6 +1813,9 @@ force_instrument_lock_held(PyCodeObject *code, PyInterpreterState *interp)
     if (code->co_flags & CO_NO_MONITORING_EVENTS) {
         return 0;
     }
+#ifdef _Py_TIER2
+    _PyCode_ResetJITCounter(code);
+#endif
     if (update_instrumentation_data(code, interp)) {
         return -1;
     }
@@ -1849,7 +1841,6 @@ force_instrument_lock_held(PyCodeObject *code, PyInterpreterState *interp)
     }
     /* Insert instrumentation */
     for (int i = code->_co_firsttraceable; i < code_len; i+= _PyInstruction_GetLength(code, i)) {
-        assert(_PyCode_CODE(code)[i].op.code != ENTER_EXECUTOR);
         _Py_CODEUNIT instr = _Py_GetBaseCodeUnit(code, i);
         CHECK(instr.op.code != 0);
         int base_opcode = instr.op.code;

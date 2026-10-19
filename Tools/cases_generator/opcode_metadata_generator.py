@@ -57,8 +57,6 @@ FLAGS = [
     "NO_SAVE_IP",
     "PERIODIC",
     "UNPREDICTABLE_JUMP",
-    "NEEDS_GUARD_IP",
-    "RECORDS_VALUE",
 ]
 
 

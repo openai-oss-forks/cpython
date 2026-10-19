@@ -9,6 +9,7 @@ extern "C" {
 #endif
 
 #include "pycore_backoff.h"     // _Py_BackoffCounter
+#include "pycore_pyatomic_ft_wrappers.h"  // FT_ATOMIC_*
 #include "pycore_structs.h"     // _Py_CODEUNIT
 #include "pycore_tstate.h"      // _PyThreadStateImpl
 
@@ -41,13 +42,122 @@ _py_set_opcode(_Py_CODEUNIT *word, uint8_t opcode)
 #define _Py_SET_OPCODE(word, opcode) _py_set_opcode(&(word), (opcode))
 
 
-// We hide some of the newer PyCodeObject fields behind macros.
-// This helps with backporting certain changes to 3.12.
-#define _PyCode_HAS_EXECUTORS(CODE) \
-    (CODE->co_executors != NULL)
+#define _Py_JIT_THRESHOLD ((uint32_t)2 << 12)
+#define _Py_JIT_ENTRY_WARMUP 2
+#define _Py_JIT_BACKEDGE_WARMUP 1
+#define _Py_JIT_MAX_CODE_SIZE ((Py_ssize_t)1 << 12)
+#define _Py_JIT_COUNTER_COMPILING (UINT32_MAX - 1)
+#define _Py_JIT_COUNTER_DISABLED UINT32_MAX
+
+// Get returns a borrowed pointer. Set does not adjust reference counts; the
+// caller supplies or releases the reference owned by the code object.
+static inline struct _PyExecutorObject *
+_PyCode_GetExecutor(PyCodeObject *code)
+{
+    return FT_ATOMIC_LOAD_PTR_ACQUIRE(code->co_executor);
+}
+
+static inline void
+_PyCode_SetExecutor(PyCodeObject *code, struct _PyExecutorObject *executor)
+{
+    FT_ATOMIC_STORE_PTR_RELEASE(code->co_executor, executor);
+}
+
+#define _PyCode_HAS_EXECUTOR(CODE) \
+    (_PyCode_GetExecutor(CODE) != NULL)
 #define _PyCode_HAS_INSTRUMENTATION(CODE) \
     (CODE->_co_instrumentation_version > 0)
 
+// A code object warms from zero to _Py_JIT_THRESHOLD. The thread that moves it
+// from the threshold to _Py_JIT_COUNTER_COMPILING owns compilation. Publishing
+// an executor or failing to compile disables the counter; invalidating the
+// executor resets it for another attempt.
+static inline uint32_t
+_PyCode_GetJITCounter(PyCodeObject *code)
+{
+    return FT_ATOMIC_LOAD_UINT32_RELAXED(code->_co_jit_counter);
+}
+
+static inline void
+_PyCode_SetJITCounter(PyCodeObject *code, uint32_t counter)
+{
+    FT_ATOMIC_STORE_UINT32_RELAXED(code->_co_jit_counter, counter);
+}
+
+static inline bool
+_PyCode_IsJITEligible(PyCodeObject *code)
+{
+    int generator_flags = CO_GENERATOR | CO_COROUTINE | CO_ASYNC_GENERATOR | CO_ITERABLE_COROUTINE;
+    return !(code->co_flags & generator_flags) && Py_SIZE(code) <= _Py_JIT_MAX_CODE_SIZE;
+}
+
+static inline void
+_PyCode_ResetJITCounter(PyCodeObject *code)
+{
+    uint32_t counter = _PyCode_IsJITEligible(code) ? 0 : _Py_JIT_COUNTER_DISABLED;
+    _PyCode_SetJITCounter(code, counter);
+}
+
+static inline void
+_PyCode_DisableJIT(PyCodeObject *code)
+{
+    _PyCode_SetJITCounter(code, _Py_JIT_COUNTER_DISABLED);
+}
+
+// `counter` is a relaxed snapshot. Return true when this code is ready for a
+// compilation attempt.
+static inline bool
+_PyCode_WarmupJIT(PyCodeObject *code, uint32_t counter, uint32_t increment)
+{
+#ifdef Py_GIL_DISABLED
+    while (counter < _Py_JIT_THRESHOLD) {
+        uint32_t remaining = _Py_JIT_THRESHOLD - counter;
+        uint32_t next = counter + Py_MIN(increment, remaining);
+        if (_Py_atomic_compare_exchange_uint32(&code->_co_jit_counter, &counter, next)) {
+            return next == _Py_JIT_THRESHOLD;
+        }
+    }
+    return counter == _Py_JIT_THRESHOLD;
+#else
+    if (counter >= _Py_JIT_THRESHOLD) {
+        return counter == _Py_JIT_THRESHOLD;
+    }
+    uint32_t remaining = _Py_JIT_THRESHOLD - counter;
+    uint32_t next = counter + Py_MIN(increment, remaining);
+    _PyCode_SetJITCounter(code, next);
+    return next == _Py_JIT_THRESHOLD;
+#endif
+}
+
+static inline bool
+_PyCode_BeginJIT(PyCodeObject *code)
+{
+#ifdef Py_GIL_DISABLED
+    uint32_t expected = _Py_JIT_THRESHOLD;
+    return _Py_atomic_compare_exchange_uint32(&code->_co_jit_counter, &expected, _Py_JIT_COUNTER_COMPILING);
+#else
+    if (_PyCode_GetJITCounter(code) != _Py_JIT_THRESHOLD) {
+        return false;
+    }
+    _PyCode_SetJITCounter(code, _Py_JIT_COUNTER_COMPILING);
+    return true;
+#endif
+}
+
+// The caller serializes Begin and Finish. Finish disables this attempt unless
+// invalidation has reset the counter.
+static inline void
+_PyCode_FinishJIT(PyCodeObject *code)
+{
+#ifdef Py_GIL_DISABLED
+    uint32_t expected = _Py_JIT_COUNTER_COMPILING;
+    _Py_atomic_compare_exchange_uint32(&code->_co_jit_counter, &expected, _Py_JIT_COUNTER_DISABLED);
+#else
+    if (_PyCode_GetJITCounter(code) == _Py_JIT_COUNTER_COMPILING) {
+        _PyCode_DisableJIT(code);
+    }
+#endif
+}
 
 extern PyStatus _PyCode_Init(PyInterpreterState *interp);
 extern void _PyCode_Fini(PyInterpreterState *interp);
@@ -295,7 +405,9 @@ extern int _PyCode_SafeAddr2Line(PyCodeObject *co, int addr);
 
 
 /** API for executors */
-extern void _PyCode_Clear_Executors(PyCodeObject *code);
+// Invalidate and release the executor owned by `code`, then reset its warmup
+// counter. The caller must own `code` exclusively or hold its lock.
+extern void _PyCode_ClearExecutor(PyCodeObject *code);
 
 
 #define ENABLE_SPECIALIZATION 1
@@ -329,7 +441,7 @@ PyAPI_FUNC(void) _Py_Specialize_ToBool(_PyStackRef value, _Py_CODEUNIT *instr);
 PyAPI_FUNC(void) _Py_Specialize_ContainsOp(_PyStackRef value, _Py_CODEUNIT *instr);
 PyAPI_FUNC(void) _Py_GatherStats_GetIter(_PyStackRef iterable);
 PyAPI_FUNC(void) _Py_Specialize_CallFunctionEx(_PyStackRef func_st, _Py_CODEUNIT *instr);
-PyAPI_FUNC(void) _Py_Specialize_Resume(_Py_CODEUNIT *instr, PyThreadState *tstate, _PyInterpreterFrame *frame);
+PyAPI_FUNC(void) _Py_Specialize_Resume(_Py_CODEUNIT *instr, PyThreadState *tstate);
 PyAPI_FUNC(void) _Py_Specialize_GetIter(_PyStackRef iterable, _Py_CODEUNIT *instr);
 
 // Utility functions for reading/writing 32/64-bit values in the inline caches.
@@ -462,14 +574,6 @@ write_location_entry_start(uint8_t *ptr, int code, int length)
 // about when thinking about the opcode transitions as a state machine:
 #define ADAPTIVE_COOLDOWN_VALUE 52
 #define ADAPTIVE_COOLDOWN_BACKOFF 0
-
-// Can't assert this in pycore_backoff.h because of header order dependencies
-#if JUMP_BACKWARD_INITIAL_VALUE <= ADAPTIVE_COOLDOWN_VALUE
-#  error  "JIT threshold value should be larger than adaptive cooldown value"
-#endif
-#if SIDE_EXIT_INITIAL_VALUE <= ADAPTIVE_COOLDOWN_VALUE
-#  error  "Cold exit value should be larger than adaptive cooldown value"
-#endif
 
 static inline _Py_BackoffCounter
 adaptive_counter_bits(uint16_t value, uint16_t backoff) {

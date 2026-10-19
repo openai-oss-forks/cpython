@@ -19,8 +19,6 @@ from opcode import (
     _specialized_opmap,
 )
 
-from _opcode import get_executor
-
 __all__ = ["code_info", "dis", "disassemble", "distb", "disco",
            "findlinestarts", "findlabels", "show_code",
            "get_instructions", "Instruction", "Bytecode"] + _opcodes_all
@@ -34,7 +32,6 @@ CONVERT_VALUE = opmap['CONVERT_VALUE']
 SET_FUNCTION_ATTRIBUTE = opmap['SET_FUNCTION_ATTRIBUTE']
 FUNCTION_ATTR_FLAGS = ('defaults', 'kwdefaults', 'annotations', 'closure', 'annotate')
 
-ENTER_EXECUTOR = opmap['ENTER_EXECUTOR']
 IMPORT_NAME = opmap['IMPORT_NAME']
 LOAD_GLOBAL = opmap['LOAD_GLOBAL']
 LOAD_SMALL_INT = opmap['LOAD_SMALL_INT']
@@ -223,24 +220,7 @@ def _deoptop(op):
 
 def _get_code_array(co, adaptive, show_jit):
     if adaptive:
-        code = co._co_code_adaptive
-        res = []
-        found = False
-        for i in range(0, len(code), 2):
-            op, arg = code[i], code[i+1]
-            if op == ENTER_EXECUTOR and not show_jit:
-                try:
-                    ex = get_executor(co, i)
-                except (ValueError, RuntimeError):
-                    ex = None
-
-                if ex:
-                    op, arg = ex.get_opcode(), ex.get_oparg()
-                    found = True
-
-            res.append(op.to_bytes())
-            res.append(arg.to_bytes())
-        return code if not found else b''.join(res)
+        return co._co_code_adaptive
     else:
         return co.co_code
 
@@ -777,8 +757,7 @@ def _get_instructions_bytes(code, linestarts=None, line_offset=0, co_positions=N
 
     """
     # Use the basic, unadaptive code for finding labels and actually walking the
-    # bytecode, since replacements like ENTER_EXECUTOR and INSTRUMENTED_* can
-    # mess that logic up pretty badly:
+    # bytecode, since INSTRUMENTED_* replacements can mess that logic up:
     original_code = original_code or code
     co_positions = co_positions or iter(())
 
@@ -797,9 +776,6 @@ def _get_instructions_bytes(code, linestarts=None, line_offset=0, co_positions=N
         positions = Positions(*next(co_positions, ()))
         deop = _deoptop(op)
         op = code[offset]
-        if op == ENTER_EXECUTOR:
-            arg = code[offset+1]
-
         if arg_resolver:
             argval, argrepr = arg_resolver.get_argval_argrepr(op, arg, offset)
         else:

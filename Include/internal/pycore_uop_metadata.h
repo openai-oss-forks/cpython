@@ -153,7 +153,9 @@ const uint32_t _PyUop_Flags[MAX_UOP_ID+1] = {
     [_BINARY_OP_SUBSCR_DICT_KNOWN_HASH] = HAS_ERROR_FLAG | HAS_ERROR_NO_POP_FLAG | HAS_ESCAPES_FLAG,
     [_BINARY_OP_SUBSCR_DICT] = HAS_ERROR_FLAG | HAS_ERROR_NO_POP_FLAG | HAS_ESCAPES_FLAG,
     [_BINARY_OP_SUBSCR_CHECK_FUNC] = HAS_EXIT_FLAG,
+    [_BINARY_OP_SUBSCR_CHECK_FUNC_INLINE] = HAS_EXIT_FLAG,
     [_BINARY_OP_SUBSCR_INIT_CALL] = 0,
+    [_BINARY_OP_SUBSCR_TIER_TWO] = HAS_ERROR_FLAG | HAS_ERROR_NO_POP_FLAG | HAS_ESCAPES_FLAG,
     [_LIST_APPEND] = HAS_ARG_FLAG | HAS_ERROR_FLAG,
     [_SET_ADD] = HAS_ARG_FLAG | HAS_ERROR_FLAG | HAS_ESCAPES_FLAG,
     [_STORE_SUBSCR] = HAS_ERROR_FLAG | HAS_ESCAPES_FLAG,
@@ -164,7 +166,7 @@ const uint32_t _PyUop_Flags[MAX_UOP_ID+1] = {
     [_CALL_INTRINSIC_1] = HAS_ARG_FLAG | HAS_ERROR_FLAG | HAS_ERROR_NO_POP_FLAG | HAS_ESCAPES_FLAG,
     [_CALL_INTRINSIC_2] = HAS_ARG_FLAG | HAS_ERROR_FLAG | HAS_ERROR_NO_POP_FLAG | HAS_ESCAPES_FLAG,
     [_MAKE_HEAP_SAFE] = 0,
-    [_RETURN_VALUE] = HAS_ESCAPES_FLAG | HAS_SYNC_SP_FLAG | HAS_NEEDS_GUARD_IP_FLAG,
+    [_RETURN_VALUE] = HAS_ESCAPES_FLAG | HAS_SYNC_SP_FLAG,
     [_GET_AITER] = HAS_ERROR_FLAG | HAS_ESCAPES_FLAG,
     [_GET_ANEXT] = HAS_ERROR_FLAG | HAS_ERROR_NO_POP_FLAG | HAS_ESCAPES_FLAG,
     [_GET_AWAITABLE] = HAS_ARG_FLAG | HAS_ERROR_FLAG | HAS_ESCAPES_FLAG,
@@ -174,7 +176,7 @@ const uint32_t _PyUop_Flags[MAX_UOP_ID+1] = {
     [_SEND_VIRTUAL_TIER_TWO] = HAS_EXIT_FLAG | HAS_ERROR_FLAG | HAS_ERROR_NO_POP_FLAG,
     [_GUARD_3OS_ASYNC_GEN_ASEND] = HAS_EXIT_FLAG,
     [_SEND_ASYNC_GEN_TIER_TWO] = HAS_EXIT_FLAG | HAS_ERROR_FLAG | HAS_ERROR_NO_POP_FLAG | HAS_ESCAPES_FLAG,
-    [_YIELD_VALUE] = HAS_ARG_FLAG | HAS_ESCAPES_FLAG | HAS_SYNC_SP_FLAG | HAS_NEEDS_GUARD_IP_FLAG,
+    [_YIELD_VALUE] = HAS_ARG_FLAG | HAS_ESCAPES_FLAG | HAS_SYNC_SP_FLAG,
     [_POP_EXCEPT] = HAS_ESCAPES_FLAG,
     [_LOAD_COMMON_CONSTANT] = HAS_ARG_FLAG,
     [_LOAD_BUILD_CLASS] = HAS_ERROR_FLAG | HAS_ESCAPES_FLAG,
@@ -233,6 +235,8 @@ const uint32_t _PyUop_Flags[MAX_UOP_ID+1] = {
     [_LOAD_ATTR_CLASS] = HAS_ESCAPES_FLAG,
     [_LOAD_ATTR_PROPERTY_FRAME] = HAS_ARG_FLAG | HAS_EXIT_FLAG,
     [_LOAD_ATTR_GETATTRIBUTE_OVERRIDDEN_FRAME] = HAS_ARG_FLAG | HAS_NAME_FLAG | HAS_EXIT_FLAG,
+    [_LOAD_ATTR_PROPERTY_TIER_TWO] = HAS_ARG_FLAG | HAS_NAME_FLAG | HAS_ERROR_FLAG | HAS_ESCAPES_FLAG,
+    [_LOAD_ATTR_GETATTRIBUTE_OVERRIDDEN_TIER_TWO] = HAS_ARG_FLAG | HAS_NAME_FLAG | HAS_ERROR_FLAG | HAS_ESCAPES_FLAG,
     [_GUARD_DORV_NO_DICT] = HAS_EXIT_FLAG,
     [_STORE_ATTR_INSTANCE_VALUE] = HAS_ESCAPES_FLAG,
     [_LOCK_OBJECT] = HAS_DEOPT_FLAG,
@@ -291,6 +295,9 @@ const uint32_t _PyUop_Flags[MAX_UOP_ID+1] = {
     [_CHECK_ATTR_METHOD_LAZY_DICT] = HAS_EXIT_FLAG,
     [_LOAD_ATTR_METHOD_LAZY_DICT] = HAS_ARG_FLAG,
     [_MAYBE_EXPAND_METHOD] = HAS_ARG_FLAG | HAS_ESCAPES_FLAG,
+    [_CALL_TIER_TWO] = HAS_ARG_FLAG | HAS_ERROR_FLAG | HAS_ERROR_NO_POP_FLAG | HAS_ESCAPES_FLAG | HAS_SYNC_SP_FLAG,
+    [_CALL_INIT_TIER_TWO] = HAS_ARG_FLAG | HAS_ERROR_FLAG | HAS_ERROR_NO_POP_FLAG | HAS_ESCAPES_FLAG | HAS_SYNC_SP_FLAG,
+    [_CALL_KW_TIER_TWO] = HAS_ARG_FLAG | HAS_ERROR_FLAG | HAS_ERROR_NO_POP_FLAG | HAS_ESCAPES_FLAG | HAS_SYNC_SP_FLAG,
     [_PY_FRAME_GENERAL] = HAS_ARG_FLAG | HAS_ERROR_FLAG | HAS_ERROR_NO_POP_FLAG | HAS_ESCAPES_FLAG | HAS_SYNC_SP_FLAG,
     [_CHECK_FUNCTION_VERSION] = HAS_ARG_FLAG | HAS_EXIT_FLAG,
     [_CHECK_FUNCTION_VERSION_INLINE] = HAS_EXIT_FLAG,
@@ -310,7 +317,7 @@ const uint32_t _PyUop_Flags[MAX_UOP_ID+1] = {
     [_INIT_CALL_PY_EXACT_ARGS_3] = HAS_PURE_FLAG,
     [_INIT_CALL_PY_EXACT_ARGS_4] = HAS_PURE_FLAG,
     [_INIT_CALL_PY_EXACT_ARGS] = HAS_ARG_FLAG | HAS_PURE_FLAG,
-    [_PUSH_FRAME] = HAS_SYNC_SP_FLAG | HAS_NEEDS_GUARD_IP_FLAG,
+    [_PUSH_FRAME] = HAS_SYNC_SP_FLAG,
     [_GUARD_NOS_NULL] = HAS_EXIT_FLAG,
     [_GUARD_THIRD_NULL] = HAS_EXIT_FLAG,
     [_GUARD_CALLABLE_TYPE_1] = HAS_EXIT_FLAG,
@@ -364,7 +371,7 @@ const uint32_t _PyUop_Flags[MAX_UOP_ID+1] = {
     [_CALL_FUNCTION_EX_NON_PY_GENERAL] = HAS_ERROR_FLAG | HAS_ESCAPES_FLAG,
     [_MAKE_FUNCTION] = HAS_ERROR_FLAG | HAS_ERROR_NO_POP_FLAG | HAS_ESCAPES_FLAG,
     [_SET_FUNCTION_ATTRIBUTE] = HAS_ARG_FLAG,
-    [_RETURN_GENERATOR] = HAS_ERROR_FLAG | HAS_ESCAPES_FLAG | HAS_SYNC_SP_FLAG | HAS_NEEDS_GUARD_IP_FLAG,
+    [_RETURN_GENERATOR] = HAS_ERROR_FLAG | HAS_ESCAPES_FLAG | HAS_SYNC_SP_FLAG,
     [_BUILD_SLICE] = HAS_ARG_FLAG | HAS_ERROR_FLAG | HAS_ESCAPES_FLAG,
     [_CONVERT_VALUE] = HAS_ARG_FLAG | HAS_ERROR_FLAG | HAS_ESCAPES_FLAG,
     [_FORMAT_SIMPLE] = HAS_ERROR_FLAG | HAS_ESCAPES_FLAG,
@@ -391,45 +398,23 @@ const uint32_t _PyUop_Flags[MAX_UOP_ID+1] = {
     [_GUARD_BIT_IS_UNSET_POP] = HAS_ARG_FLAG | HAS_EXIT_FLAG,
     [_GUARD_IS_NONE_POP] = HAS_EXIT_FLAG,
     [_GUARD_IS_NOT_NONE_POP] = HAS_EXIT_FLAG | HAS_ESCAPES_FLAG,
-    [_JUMP_TO_TOP] = 0,
+    [_JUMP] = 0,
     [_SET_IP] = 0,
     [_CHECK_STACK_SPACE_OPERAND] = HAS_DEOPT_FLAG,
     [_SAVE_RETURN_OFFSET] = HAS_ARG_FLAG,
-    [_EXIT_TRACE] = HAS_ESCAPES_FLAG,
+    [_EXIT] = HAS_ESCAPES_FLAG | HAS_SYNC_SP_FLAG,
     [_DYNAMIC_EXIT] = HAS_ESCAPES_FLAG,
     [_CHECK_VALIDITY] = HAS_DEOPT_FLAG,
     [_LOAD_CONST_INLINE] = HAS_PURE_FLAG,
     [_LOAD_CONST_INLINE_BORROW] = HAS_PURE_FLAG,
     [_RROT_3] = HAS_PURE_FLAG,
     [_START_EXECUTOR] = HAS_DEOPT_FLAG,
-    [_MAKE_WARM] = 0,
     [_FATAL_ERROR] = 0,
     [_DEOPT] = HAS_SYNC_SP_FLAG,
     [_HANDLE_PENDING_AND_DEOPT] = HAS_ESCAPES_FLAG | HAS_SYNC_SP_FLAG,
     [_ERROR_POP_N] = HAS_ARG_FLAG | HAS_SYNC_SP_FLAG,
     [_SPILL_OR_RELOAD] = 0,
     [_TIER2_RESUME_CHECK] = HAS_PERIODIC_FLAG,
-    [_COLD_EXIT] = HAS_ESCAPES_FLAG | HAS_SYNC_SP_FLAG,
-    [_COLD_DYNAMIC_EXIT] = HAS_SYNC_SP_FLAG,
-    [_GUARD_CODE_VERSION__PUSH_FRAME] = HAS_EXIT_FLAG,
-    [_GUARD_CODE_VERSION_YIELD_VALUE] = HAS_EXIT_FLAG,
-    [_GUARD_CODE_VERSION_RETURN_VALUE] = HAS_EXIT_FLAG,
-    [_GUARD_CODE_VERSION_RETURN_GENERATOR] = HAS_EXIT_FLAG,
-    [_GUARD_IP__PUSH_FRAME] = HAS_EXIT_FLAG,
-    [_GUARD_IP_YIELD_VALUE] = HAS_EXIT_FLAG,
-    [_GUARD_IP_RETURN_VALUE] = HAS_EXIT_FLAG,
-    [_GUARD_IP_RETURN_GENERATOR] = HAS_EXIT_FLAG,
-    [_RECORD_TOS] = HAS_RECORDS_VALUE_FLAG,
-    [_RECORD_TOS_TYPE] = HAS_RECORDS_VALUE_FLAG,
-    [_RECORD_NOS] = HAS_RECORDS_VALUE_FLAG,
-    [_RECORD_NOS_TYPE] = HAS_RECORDS_VALUE_FLAG,
-    [_RECORD_NOS_GEN_FUNC] = HAS_RECORDS_VALUE_FLAG,
-    [_RECORD_3OS_GEN_FUNC] = HAS_RECORDS_VALUE_FLAG,
-    [_RECORD_4OS] = HAS_RECORDS_VALUE_FLAG,
-    [_RECORD_CALLABLE] = HAS_ARG_FLAG | HAS_RECORDS_VALUE_FLAG,
-    [_RECORD_CALLABLE_KW] = HAS_ARG_FLAG | HAS_RECORDS_VALUE_FLAG,
-    [_RECORD_BOUND_METHOD] = HAS_ARG_FLAG | HAS_RECORDS_VALUE_FLAG,
-    [_RECORD_CODE] = HAS_RECORDS_VALUE_FLAG,
 };
 
 const ReplicationRange _PyUop_Replication[MAX_UOP_ID+1] = {
@@ -1507,6 +1492,15 @@ const _PyUopCachingInfo _PyUop_Caching[MAX_UOP_ID+1] = {
             { -1, -1, -1 },
         },
     },
+    [_BINARY_OP_SUBSCR_CHECK_FUNC_INLINE] = {
+        .best = { 2, 2, 2, 2 },
+        .entries = {
+            { -1, -1, -1 },
+            { -1, -1, -1 },
+            { 3, 2, _BINARY_OP_SUBSCR_CHECK_FUNC_INLINE_r23 },
+            { -1, -1, -1 },
+        },
+    },
     [_BINARY_OP_SUBSCR_INIT_CALL] = {
         .best = { 0, 1, 2, 3 },
         .entries = {
@@ -1514,6 +1508,15 @@ const _PyUopCachingInfo _PyUop_Caching[MAX_UOP_ID+1] = {
             { 1, 1, _BINARY_OP_SUBSCR_INIT_CALL_r11 },
             { 1, 2, _BINARY_OP_SUBSCR_INIT_CALL_r21 },
             { 1, 3, _BINARY_OP_SUBSCR_INIT_CALL_r31 },
+        },
+    },
+    [_BINARY_OP_SUBSCR_TIER_TWO] = {
+        .best = { 2, 2, 2, 2 },
+        .entries = {
+            { -1, -1, -1 },
+            { -1, -1, -1 },
+            { 1, 2, _BINARY_OP_SUBSCR_TIER_TWO_r21 },
+            { -1, -1, -1 },
         },
     },
     [_LIST_APPEND] = {
@@ -2227,6 +2230,24 @@ const _PyUopCachingInfo _PyUop_Caching[MAX_UOP_ID+1] = {
             { -1, -1, -1 },
         },
     },
+    [_LOAD_ATTR_PROPERTY_TIER_TWO] = {
+        .best = { 1, 1, 1, 1 },
+        .entries = {
+            { -1, -1, -1 },
+            { 1, 1, _LOAD_ATTR_PROPERTY_TIER_TWO_r11 },
+            { -1, -1, -1 },
+            { -1, -1, -1 },
+        },
+    },
+    [_LOAD_ATTR_GETATTRIBUTE_OVERRIDDEN_TIER_TWO] = {
+        .best = { 1, 1, 1, 1 },
+        .entries = {
+            { -1, -1, -1 },
+            { 1, 1, _LOAD_ATTR_GETATTRIBUTE_OVERRIDDEN_TIER_TWO_r11 },
+            { -1, -1, -1 },
+            { -1, -1, -1 },
+        },
+    },
     [_GUARD_DORV_NO_DICT] = {
         .best = { 0, 1, 2, 3 },
         .entries = {
@@ -2745,6 +2766,33 @@ const _PyUopCachingInfo _PyUop_Caching[MAX_UOP_ID+1] = {
         .entries = {
             { 0, 0, _MAYBE_EXPAND_METHOD_r00 },
             { -1, -1, -1 },
+            { -1, -1, -1 },
+            { -1, -1, -1 },
+        },
+    },
+    [_CALL_TIER_TWO] = {
+        .best = { 0, 0, 0, 0 },
+        .entries = {
+            { 1, 1, _CALL_TIER_TWO_r01 },
+            { -1, -1, -1 },
+            { -1, -1, -1 },
+            { -1, -1, -1 },
+        },
+    },
+    [_CALL_INIT_TIER_TWO] = {
+        .best = { 0, 0, 0, 0 },
+        .entries = {
+            { 1, 1, _CALL_INIT_TIER_TWO_r01 },
+            { -1, -1, -1 },
+            { -1, -1, -1 },
+            { -1, -1, -1 },
+        },
+    },
+    [_CALL_KW_TIER_TWO] = {
+        .best = { 1, 1, 1, 1 },
+        .entries = {
+            { -1, -1, -1 },
+            { 1, 1, _CALL_KW_TIER_TWO_r11 },
             { -1, -1, -1 },
             { -1, -1, -1 },
         },
@@ -3649,13 +3697,13 @@ const _PyUopCachingInfo _PyUop_Caching[MAX_UOP_ID+1] = {
             { -1, -1, -1 },
         },
     },
-    [_JUMP_TO_TOP] = {
-        .best = { 0, 0, 0, 0 },
+    [_JUMP] = {
+        .best = { 0, 1, 2, 3 },
         .entries = {
-            { 0, 0, _JUMP_TO_TOP_r00 },
-            { -1, -1, -1 },
-            { -1, -1, -1 },
-            { -1, -1, -1 },
+            { 0, 0, _JUMP_r00 },
+            { 1, 1, _JUMP_r11 },
+            { 2, 2, _JUMP_r22 },
+            { 3, 3, _JUMP_r33 },
         },
     },
     [_SET_IP] = {
@@ -3685,13 +3733,13 @@ const _PyUopCachingInfo _PyUop_Caching[MAX_UOP_ID+1] = {
             { 3, 3, _SAVE_RETURN_OFFSET_r33 },
         },
     },
-    [_EXIT_TRACE] = {
+    [_EXIT] = {
         .best = { 0, 1, 2, 3 },
         .entries = {
-            { 0, 0, _EXIT_TRACE_r00 },
-            { 0, 0, _EXIT_TRACE_r10 },
-            { 0, 0, _EXIT_TRACE_r20 },
-            { 0, 0, _EXIT_TRACE_r30 },
+            { 0, 0, _EXIT_r00 },
+            { 0, 0, _EXIT_r10 },
+            { 0, 0, _EXIT_r20 },
+            { 0, 0, _EXIT_r30 },
         },
     },
     [_DYNAMIC_EXIT] = {
@@ -3748,15 +3796,6 @@ const _PyUopCachingInfo _PyUop_Caching[MAX_UOP_ID+1] = {
             { -1, -1, -1 },
         },
     },
-    [_MAKE_WARM] = {
-        .best = { 0, 1, 2, 3 },
-        .entries = {
-            { 0, 0, _MAKE_WARM_r00 },
-            { 1, 1, _MAKE_WARM_r11 },
-            { 2, 2, _MAKE_WARM_r22 },
-            { 3, 3, _MAKE_WARM_r33 },
-        },
-    },
     [_FATAL_ERROR] = {
         .best = { 0, 1, 2, 3 },
         .entries = {
@@ -3800,96 +3839,6 @@ const _PyUopCachingInfo _PyUop_Caching[MAX_UOP_ID+1] = {
             { 1, 1, _TIER2_RESUME_CHECK_r11 },
             { 2, 2, _TIER2_RESUME_CHECK_r22 },
             { 3, 3, _TIER2_RESUME_CHECK_r33 },
-        },
-    },
-    [_COLD_EXIT] = {
-        .best = { 0, 0, 0, 0 },
-        .entries = {
-            { 0, 0, _COLD_EXIT_r00 },
-            { -1, -1, -1 },
-            { -1, -1, -1 },
-            { -1, -1, -1 },
-        },
-    },
-    [_COLD_DYNAMIC_EXIT] = {
-        .best = { 0, 0, 0, 0 },
-        .entries = {
-            { 0, 0, _COLD_DYNAMIC_EXIT_r00 },
-            { -1, -1, -1 },
-            { -1, -1, -1 },
-            { -1, -1, -1 },
-        },
-    },
-    [_GUARD_CODE_VERSION__PUSH_FRAME] = {
-        .best = { 0, 1, 2, 3 },
-        .entries = {
-            { 0, 0, _GUARD_CODE_VERSION__PUSH_FRAME_r00 },
-            { 1, 1, _GUARD_CODE_VERSION__PUSH_FRAME_r11 },
-            { 2, 2, _GUARD_CODE_VERSION__PUSH_FRAME_r22 },
-            { 3, 3, _GUARD_CODE_VERSION__PUSH_FRAME_r33 },
-        },
-    },
-    [_GUARD_CODE_VERSION_YIELD_VALUE] = {
-        .best = { 0, 1, 2, 3 },
-        .entries = {
-            { 0, 0, _GUARD_CODE_VERSION_YIELD_VALUE_r00 },
-            { 1, 1, _GUARD_CODE_VERSION_YIELD_VALUE_r11 },
-            { 2, 2, _GUARD_CODE_VERSION_YIELD_VALUE_r22 },
-            { 3, 3, _GUARD_CODE_VERSION_YIELD_VALUE_r33 },
-        },
-    },
-    [_GUARD_CODE_VERSION_RETURN_VALUE] = {
-        .best = { 0, 1, 2, 3 },
-        .entries = {
-            { 0, 0, _GUARD_CODE_VERSION_RETURN_VALUE_r00 },
-            { 1, 1, _GUARD_CODE_VERSION_RETURN_VALUE_r11 },
-            { 2, 2, _GUARD_CODE_VERSION_RETURN_VALUE_r22 },
-            { 3, 3, _GUARD_CODE_VERSION_RETURN_VALUE_r33 },
-        },
-    },
-    [_GUARD_CODE_VERSION_RETURN_GENERATOR] = {
-        .best = { 0, 1, 2, 3 },
-        .entries = {
-            { 0, 0, _GUARD_CODE_VERSION_RETURN_GENERATOR_r00 },
-            { 1, 1, _GUARD_CODE_VERSION_RETURN_GENERATOR_r11 },
-            { 2, 2, _GUARD_CODE_VERSION_RETURN_GENERATOR_r22 },
-            { 3, 3, _GUARD_CODE_VERSION_RETURN_GENERATOR_r33 },
-        },
-    },
-    [_GUARD_IP__PUSH_FRAME] = {
-        .best = { 0, 1, 2, 3 },
-        .entries = {
-            { 0, 0, _GUARD_IP__PUSH_FRAME_r00 },
-            { 1, 1, _GUARD_IP__PUSH_FRAME_r11 },
-            { 2, 2, _GUARD_IP__PUSH_FRAME_r22 },
-            { 3, 3, _GUARD_IP__PUSH_FRAME_r33 },
-        },
-    },
-    [_GUARD_IP_YIELD_VALUE] = {
-        .best = { 0, 1, 2, 3 },
-        .entries = {
-            { 0, 0, _GUARD_IP_YIELD_VALUE_r00 },
-            { 1, 1, _GUARD_IP_YIELD_VALUE_r11 },
-            { 2, 2, _GUARD_IP_YIELD_VALUE_r22 },
-            { 3, 3, _GUARD_IP_YIELD_VALUE_r33 },
-        },
-    },
-    [_GUARD_IP_RETURN_VALUE] = {
-        .best = { 0, 1, 2, 3 },
-        .entries = {
-            { 0, 0, _GUARD_IP_RETURN_VALUE_r00 },
-            { 1, 1, _GUARD_IP_RETURN_VALUE_r11 },
-            { 2, 2, _GUARD_IP_RETURN_VALUE_r22 },
-            { 3, 3, _GUARD_IP_RETURN_VALUE_r33 },
-        },
-    },
-    [_GUARD_IP_RETURN_GENERATOR] = {
-        .best = { 0, 1, 2, 3 },
-        .entries = {
-            { 0, 0, _GUARD_IP_RETURN_GENERATOR_r00 },
-            { 1, 1, _GUARD_IP_RETURN_GENERATOR_r11 },
-            { 2, 2, _GUARD_IP_RETURN_GENERATOR_r22 },
-            { 3, 3, _GUARD_IP_RETURN_GENERATOR_r33 },
         },
     },
 };
@@ -4244,10 +4193,12 @@ const uint16_t _PyUop_Uncached[MAX_UOP_REGS_ID+1] = {
     [_BINARY_OP_SUBSCR_DICT_KNOWN_HASH_r23] = _BINARY_OP_SUBSCR_DICT_KNOWN_HASH,
     [_BINARY_OP_SUBSCR_DICT_r23] = _BINARY_OP_SUBSCR_DICT,
     [_BINARY_OP_SUBSCR_CHECK_FUNC_r23] = _BINARY_OP_SUBSCR_CHECK_FUNC,
+    [_BINARY_OP_SUBSCR_CHECK_FUNC_INLINE_r23] = _BINARY_OP_SUBSCR_CHECK_FUNC_INLINE,
     [_BINARY_OP_SUBSCR_INIT_CALL_r01] = _BINARY_OP_SUBSCR_INIT_CALL,
     [_BINARY_OP_SUBSCR_INIT_CALL_r11] = _BINARY_OP_SUBSCR_INIT_CALL,
     [_BINARY_OP_SUBSCR_INIT_CALL_r21] = _BINARY_OP_SUBSCR_INIT_CALL,
     [_BINARY_OP_SUBSCR_INIT_CALL_r31] = _BINARY_OP_SUBSCR_INIT_CALL,
+    [_BINARY_OP_SUBSCR_TIER_TWO_r21] = _BINARY_OP_SUBSCR_TIER_TWO,
     [_LIST_APPEND_r10] = _LIST_APPEND,
     [_SET_ADD_r10] = _SET_ADD,
     [_STORE_SUBSCR_r30] = _STORE_SUBSCR,
@@ -4383,6 +4334,8 @@ const uint16_t _PyUop_Uncached[MAX_UOP_REGS_ID+1] = {
     [_LOAD_ATTR_PROPERTY_FRAME_r22] = _LOAD_ATTR_PROPERTY_FRAME,
     [_LOAD_ATTR_PROPERTY_FRAME_r33] = _LOAD_ATTR_PROPERTY_FRAME,
     [_LOAD_ATTR_GETATTRIBUTE_OVERRIDDEN_FRAME_r11] = _LOAD_ATTR_GETATTRIBUTE_OVERRIDDEN_FRAME,
+    [_LOAD_ATTR_PROPERTY_TIER_TWO_r11] = _LOAD_ATTR_PROPERTY_TIER_TWO,
+    [_LOAD_ATTR_GETATTRIBUTE_OVERRIDDEN_TIER_TWO_r11] = _LOAD_ATTR_GETATTRIBUTE_OVERRIDDEN_TIER_TWO,
     [_GUARD_DORV_NO_DICT_r01] = _GUARD_DORV_NO_DICT,
     [_GUARD_DORV_NO_DICT_r11] = _GUARD_DORV_NO_DICT,
     [_GUARD_DORV_NO_DICT_r22] = _GUARD_DORV_NO_DICT,
@@ -4516,6 +4469,9 @@ const uint16_t _PyUop_Uncached[MAX_UOP_REGS_ID+1] = {
     [_LOAD_ATTR_METHOD_LAZY_DICT_r12] = _LOAD_ATTR_METHOD_LAZY_DICT,
     [_LOAD_ATTR_METHOD_LAZY_DICT_r23] = _LOAD_ATTR_METHOD_LAZY_DICT,
     [_MAYBE_EXPAND_METHOD_r00] = _MAYBE_EXPAND_METHOD,
+    [_CALL_TIER_TWO_r01] = _CALL_TIER_TWO,
+    [_CALL_INIT_TIER_TWO_r01] = _CALL_INIT_TIER_TWO,
+    [_CALL_KW_TIER_TWO_r11] = _CALL_KW_TIER_TWO,
     [_PY_FRAME_GENERAL_r01] = _PY_FRAME_GENERAL,
     [_CHECK_FUNCTION_VERSION_r00] = _CHECK_FUNCTION_VERSION,
     [_CHECK_FUNCTION_VERSION_INLINE_r00] = _CHECK_FUNCTION_VERSION_INLINE,
@@ -4719,7 +4675,10 @@ const uint16_t _PyUop_Uncached[MAX_UOP_REGS_ID+1] = {
     [_GUARD_IS_NONE_POP_r21] = _GUARD_IS_NONE_POP,
     [_GUARD_IS_NONE_POP_r32] = _GUARD_IS_NONE_POP,
     [_GUARD_IS_NOT_NONE_POP_r10] = _GUARD_IS_NOT_NONE_POP,
-    [_JUMP_TO_TOP_r00] = _JUMP_TO_TOP,
+    [_JUMP_r00] = _JUMP,
+    [_JUMP_r11] = _JUMP,
+    [_JUMP_r22] = _JUMP,
+    [_JUMP_r33] = _JUMP,
     [_SET_IP_r00] = _SET_IP,
     [_SET_IP_r11] = _SET_IP,
     [_SET_IP_r22] = _SET_IP,
@@ -4732,10 +4691,10 @@ const uint16_t _PyUop_Uncached[MAX_UOP_REGS_ID+1] = {
     [_SAVE_RETURN_OFFSET_r11] = _SAVE_RETURN_OFFSET,
     [_SAVE_RETURN_OFFSET_r22] = _SAVE_RETURN_OFFSET,
     [_SAVE_RETURN_OFFSET_r33] = _SAVE_RETURN_OFFSET,
-    [_EXIT_TRACE_r00] = _EXIT_TRACE,
-    [_EXIT_TRACE_r10] = _EXIT_TRACE,
-    [_EXIT_TRACE_r20] = _EXIT_TRACE,
-    [_EXIT_TRACE_r30] = _EXIT_TRACE,
+    [_EXIT_r00] = _EXIT,
+    [_EXIT_r10] = _EXIT,
+    [_EXIT_r20] = _EXIT,
+    [_EXIT_r30] = _EXIT,
     [_DYNAMIC_EXIT_r00] = _DYNAMIC_EXIT,
     [_DYNAMIC_EXIT_r10] = _DYNAMIC_EXIT,
     [_DYNAMIC_EXIT_r20] = _DYNAMIC_EXIT,
@@ -4755,10 +4714,6 @@ const uint16_t _PyUop_Uncached[MAX_UOP_REGS_ID+1] = {
     [_RROT_3_r23] = _RROT_3,
     [_RROT_3_r33] = _RROT_3,
     [_START_EXECUTOR_r00] = _START_EXECUTOR,
-    [_MAKE_WARM_r00] = _MAKE_WARM,
-    [_MAKE_WARM_r11] = _MAKE_WARM,
-    [_MAKE_WARM_r22] = _MAKE_WARM,
-    [_MAKE_WARM_r33] = _MAKE_WARM,
     [_FATAL_ERROR_r00] = _FATAL_ERROR,
     [_FATAL_ERROR_r11] = _FATAL_ERROR,
     [_FATAL_ERROR_r22] = _FATAL_ERROR,
@@ -4788,40 +4743,6 @@ const uint16_t _PyUop_Uncached[MAX_UOP_REGS_ID+1] = {
     [_TIER2_RESUME_CHECK_r11] = _TIER2_RESUME_CHECK,
     [_TIER2_RESUME_CHECK_r22] = _TIER2_RESUME_CHECK,
     [_TIER2_RESUME_CHECK_r33] = _TIER2_RESUME_CHECK,
-    [_COLD_EXIT_r00] = _COLD_EXIT,
-    [_COLD_DYNAMIC_EXIT_r00] = _COLD_DYNAMIC_EXIT,
-    [_GUARD_CODE_VERSION__PUSH_FRAME_r00] = _GUARD_CODE_VERSION__PUSH_FRAME,
-    [_GUARD_CODE_VERSION__PUSH_FRAME_r11] = _GUARD_CODE_VERSION__PUSH_FRAME,
-    [_GUARD_CODE_VERSION__PUSH_FRAME_r22] = _GUARD_CODE_VERSION__PUSH_FRAME,
-    [_GUARD_CODE_VERSION__PUSH_FRAME_r33] = _GUARD_CODE_VERSION__PUSH_FRAME,
-    [_GUARD_CODE_VERSION_YIELD_VALUE_r00] = _GUARD_CODE_VERSION_YIELD_VALUE,
-    [_GUARD_CODE_VERSION_YIELD_VALUE_r11] = _GUARD_CODE_VERSION_YIELD_VALUE,
-    [_GUARD_CODE_VERSION_YIELD_VALUE_r22] = _GUARD_CODE_VERSION_YIELD_VALUE,
-    [_GUARD_CODE_VERSION_YIELD_VALUE_r33] = _GUARD_CODE_VERSION_YIELD_VALUE,
-    [_GUARD_CODE_VERSION_RETURN_VALUE_r00] = _GUARD_CODE_VERSION_RETURN_VALUE,
-    [_GUARD_CODE_VERSION_RETURN_VALUE_r11] = _GUARD_CODE_VERSION_RETURN_VALUE,
-    [_GUARD_CODE_VERSION_RETURN_VALUE_r22] = _GUARD_CODE_VERSION_RETURN_VALUE,
-    [_GUARD_CODE_VERSION_RETURN_VALUE_r33] = _GUARD_CODE_VERSION_RETURN_VALUE,
-    [_GUARD_CODE_VERSION_RETURN_GENERATOR_r00] = _GUARD_CODE_VERSION_RETURN_GENERATOR,
-    [_GUARD_CODE_VERSION_RETURN_GENERATOR_r11] = _GUARD_CODE_VERSION_RETURN_GENERATOR,
-    [_GUARD_CODE_VERSION_RETURN_GENERATOR_r22] = _GUARD_CODE_VERSION_RETURN_GENERATOR,
-    [_GUARD_CODE_VERSION_RETURN_GENERATOR_r33] = _GUARD_CODE_VERSION_RETURN_GENERATOR,
-    [_GUARD_IP__PUSH_FRAME_r00] = _GUARD_IP__PUSH_FRAME,
-    [_GUARD_IP__PUSH_FRAME_r11] = _GUARD_IP__PUSH_FRAME,
-    [_GUARD_IP__PUSH_FRAME_r22] = _GUARD_IP__PUSH_FRAME,
-    [_GUARD_IP__PUSH_FRAME_r33] = _GUARD_IP__PUSH_FRAME,
-    [_GUARD_IP_YIELD_VALUE_r00] = _GUARD_IP_YIELD_VALUE,
-    [_GUARD_IP_YIELD_VALUE_r11] = _GUARD_IP_YIELD_VALUE,
-    [_GUARD_IP_YIELD_VALUE_r22] = _GUARD_IP_YIELD_VALUE,
-    [_GUARD_IP_YIELD_VALUE_r33] = _GUARD_IP_YIELD_VALUE,
-    [_GUARD_IP_RETURN_VALUE_r00] = _GUARD_IP_RETURN_VALUE,
-    [_GUARD_IP_RETURN_VALUE_r11] = _GUARD_IP_RETURN_VALUE,
-    [_GUARD_IP_RETURN_VALUE_r22] = _GUARD_IP_RETURN_VALUE,
-    [_GUARD_IP_RETURN_VALUE_r33] = _GUARD_IP_RETURN_VALUE,
-    [_GUARD_IP_RETURN_GENERATOR_r00] = _GUARD_IP_RETURN_GENERATOR,
-    [_GUARD_IP_RETURN_GENERATOR_r11] = _GUARD_IP_RETURN_GENERATOR,
-    [_GUARD_IP_RETURN_GENERATOR_r22] = _GUARD_IP_RETURN_GENERATOR,
-    [_GUARD_IP_RETURN_GENERATOR_r33] = _GUARD_IP_RETURN_GENERATOR,
 };
 
 const uint16_t _PyUop_SpillsAndReloads[4][4] = {
@@ -4902,6 +4823,8 @@ const char *const _PyOpcode_uop_name[MAX_UOP_REGS_ID+1] = {
     [_BINARY_OP_MULTIPLY_INT_INPLACE_RIGHT_r23] = "_BINARY_OP_MULTIPLY_INT_INPLACE_RIGHT_r23",
     [_BINARY_OP_SUBSCR_CHECK_FUNC] = "_BINARY_OP_SUBSCR_CHECK_FUNC",
     [_BINARY_OP_SUBSCR_CHECK_FUNC_r23] = "_BINARY_OP_SUBSCR_CHECK_FUNC_r23",
+    [_BINARY_OP_SUBSCR_CHECK_FUNC_INLINE] = "_BINARY_OP_SUBSCR_CHECK_FUNC_INLINE",
+    [_BINARY_OP_SUBSCR_CHECK_FUNC_INLINE_r23] = "_BINARY_OP_SUBSCR_CHECK_FUNC_INLINE_r23",
     [_BINARY_OP_SUBSCR_DICT] = "_BINARY_OP_SUBSCR_DICT",
     [_BINARY_OP_SUBSCR_DICT_r23] = "_BINARY_OP_SUBSCR_DICT_r23",
     [_BINARY_OP_SUBSCR_DICT_KNOWN_HASH] = "_BINARY_OP_SUBSCR_DICT_KNOWN_HASH",
@@ -4917,6 +4840,8 @@ const char *const _PyOpcode_uop_name[MAX_UOP_REGS_ID+1] = {
     [_BINARY_OP_SUBSCR_LIST_SLICE_r23] = "_BINARY_OP_SUBSCR_LIST_SLICE_r23",
     [_BINARY_OP_SUBSCR_STR_INT] = "_BINARY_OP_SUBSCR_STR_INT",
     [_BINARY_OP_SUBSCR_STR_INT_r23] = "_BINARY_OP_SUBSCR_STR_INT_r23",
+    [_BINARY_OP_SUBSCR_TIER_TWO] = "_BINARY_OP_SUBSCR_TIER_TWO",
+    [_BINARY_OP_SUBSCR_TIER_TWO_r21] = "_BINARY_OP_SUBSCR_TIER_TWO_r21",
     [_BINARY_OP_SUBSCR_TUPLE_INT] = "_BINARY_OP_SUBSCR_TUPLE_INT",
     [_BINARY_OP_SUBSCR_TUPLE_INT_r03] = "_BINARY_OP_SUBSCR_TUPLE_INT_r03",
     [_BINARY_OP_SUBSCR_TUPLE_INT_r13] = "_BINARY_OP_SUBSCR_TUPLE_INT_r13",
@@ -4985,6 +4910,8 @@ const char *const _PyOpcode_uop_name[MAX_UOP_REGS_ID+1] = {
     [_CALL_BUILTIN_O_r03] = "_CALL_BUILTIN_O_r03",
     [_CALL_FUNCTION_EX_NON_PY_GENERAL] = "_CALL_FUNCTION_EX_NON_PY_GENERAL",
     [_CALL_FUNCTION_EX_NON_PY_GENERAL_r31] = "_CALL_FUNCTION_EX_NON_PY_GENERAL_r31",
+    [_CALL_INIT_TIER_TWO] = "_CALL_INIT_TIER_TWO",
+    [_CALL_INIT_TIER_TWO_r01] = "_CALL_INIT_TIER_TWO_r01",
     [_CALL_INTRINSIC_1] = "_CALL_INTRINSIC_1",
     [_CALL_INTRINSIC_1_r12] = "_CALL_INTRINSIC_1_r12",
     [_CALL_INTRINSIC_2] = "_CALL_INTRINSIC_2",
@@ -4993,6 +4920,8 @@ const char *const _PyOpcode_uop_name[MAX_UOP_REGS_ID+1] = {
     [_CALL_ISINSTANCE_r31] = "_CALL_ISINSTANCE_r31",
     [_CALL_KW_NON_PY] = "_CALL_KW_NON_PY",
     [_CALL_KW_NON_PY_r11] = "_CALL_KW_NON_PY_r11",
+    [_CALL_KW_TIER_TWO] = "_CALL_KW_TIER_TWO",
+    [_CALL_KW_TIER_TWO_r11] = "_CALL_KW_TIER_TWO_r11",
     [_CALL_LEN] = "_CALL_LEN",
     [_CALL_LEN_r33] = "_CALL_LEN_r33",
     [_CALL_LIST_APPEND] = "_CALL_LIST_APPEND",
@@ -5020,6 +4949,8 @@ const char *const _PyOpcode_uop_name[MAX_UOP_REGS_ID+1] = {
     [_CALL_NON_PY_GENERAL_r01] = "_CALL_NON_PY_GENERAL_r01",
     [_CALL_STR_1] = "_CALL_STR_1",
     [_CALL_STR_1_r32] = "_CALL_STR_1_r32",
+    [_CALL_TIER_TWO] = "_CALL_TIER_TWO",
+    [_CALL_TIER_TWO_r01] = "_CALL_TIER_TWO_r01",
     [_CALL_TUPLE_1] = "_CALL_TUPLE_1",
     [_CALL_TUPLE_1_r32] = "_CALL_TUPLE_1_r32",
     [_CALL_TYPE_1] = "_CALL_TYPE_1",
@@ -5110,10 +5041,6 @@ const char *const _PyOpcode_uop_name[MAX_UOP_REGS_ID+1] = {
     [_CHECK_VALIDITY_r11] = "_CHECK_VALIDITY_r11",
     [_CHECK_VALIDITY_r22] = "_CHECK_VALIDITY_r22",
     [_CHECK_VALIDITY_r33] = "_CHECK_VALIDITY_r33",
-    [_COLD_DYNAMIC_EXIT] = "_COLD_DYNAMIC_EXIT",
-    [_COLD_DYNAMIC_EXIT_r00] = "_COLD_DYNAMIC_EXIT_r00",
-    [_COLD_EXIT] = "_COLD_EXIT",
-    [_COLD_EXIT_r00] = "_COLD_EXIT_r00",
     [_COMPARE_OP] = "_COMPARE_OP",
     [_COMPARE_OP_r21] = "_COMPARE_OP_r21",
     [_COMPARE_OP_FLOAT] = "_COMPARE_OP_FLOAT",
@@ -5180,13 +5107,13 @@ const char *const _PyOpcode_uop_name[MAX_UOP_REGS_ID+1] = {
     [_END_SEND_r31] = "_END_SEND_r31",
     [_ERROR_POP_N] = "_ERROR_POP_N",
     [_ERROR_POP_N_r00] = "_ERROR_POP_N_r00",
+    [_EXIT] = "_EXIT",
+    [_EXIT_r00] = "_EXIT_r00",
+    [_EXIT_r10] = "_EXIT_r10",
+    [_EXIT_r20] = "_EXIT_r20",
+    [_EXIT_r30] = "_EXIT_r30",
     [_EXIT_INIT_CHECK] = "_EXIT_INIT_CHECK",
     [_EXIT_INIT_CHECK_r10] = "_EXIT_INIT_CHECK_r10",
-    [_EXIT_TRACE] = "_EXIT_TRACE",
-    [_EXIT_TRACE_r00] = "_EXIT_TRACE_r00",
-    [_EXIT_TRACE_r10] = "_EXIT_TRACE_r10",
-    [_EXIT_TRACE_r20] = "_EXIT_TRACE_r20",
-    [_EXIT_TRACE_r30] = "_EXIT_TRACE_r30",
     [_EXPAND_METHOD] = "_EXPAND_METHOD",
     [_EXPAND_METHOD_r00] = "_EXPAND_METHOD_r00",
     [_EXPAND_METHOD_KW] = "_EXPAND_METHOD_KW",
@@ -5338,26 +5265,6 @@ const char *const _PyOpcode_uop_name[MAX_UOP_REGS_ID+1] = {
     [_GUARD_CALLABLE_TYPE_1_r13] = "_GUARD_CALLABLE_TYPE_1_r13",
     [_GUARD_CALLABLE_TYPE_1_r23] = "_GUARD_CALLABLE_TYPE_1_r23",
     [_GUARD_CALLABLE_TYPE_1_r33] = "_GUARD_CALLABLE_TYPE_1_r33",
-    [_GUARD_CODE_VERSION_RETURN_GENERATOR] = "_GUARD_CODE_VERSION_RETURN_GENERATOR",
-    [_GUARD_CODE_VERSION_RETURN_GENERATOR_r00] = "_GUARD_CODE_VERSION_RETURN_GENERATOR_r00",
-    [_GUARD_CODE_VERSION_RETURN_GENERATOR_r11] = "_GUARD_CODE_VERSION_RETURN_GENERATOR_r11",
-    [_GUARD_CODE_VERSION_RETURN_GENERATOR_r22] = "_GUARD_CODE_VERSION_RETURN_GENERATOR_r22",
-    [_GUARD_CODE_VERSION_RETURN_GENERATOR_r33] = "_GUARD_CODE_VERSION_RETURN_GENERATOR_r33",
-    [_GUARD_CODE_VERSION_RETURN_VALUE] = "_GUARD_CODE_VERSION_RETURN_VALUE",
-    [_GUARD_CODE_VERSION_RETURN_VALUE_r00] = "_GUARD_CODE_VERSION_RETURN_VALUE_r00",
-    [_GUARD_CODE_VERSION_RETURN_VALUE_r11] = "_GUARD_CODE_VERSION_RETURN_VALUE_r11",
-    [_GUARD_CODE_VERSION_RETURN_VALUE_r22] = "_GUARD_CODE_VERSION_RETURN_VALUE_r22",
-    [_GUARD_CODE_VERSION_RETURN_VALUE_r33] = "_GUARD_CODE_VERSION_RETURN_VALUE_r33",
-    [_GUARD_CODE_VERSION_YIELD_VALUE] = "_GUARD_CODE_VERSION_YIELD_VALUE",
-    [_GUARD_CODE_VERSION_YIELD_VALUE_r00] = "_GUARD_CODE_VERSION_YIELD_VALUE_r00",
-    [_GUARD_CODE_VERSION_YIELD_VALUE_r11] = "_GUARD_CODE_VERSION_YIELD_VALUE_r11",
-    [_GUARD_CODE_VERSION_YIELD_VALUE_r22] = "_GUARD_CODE_VERSION_YIELD_VALUE_r22",
-    [_GUARD_CODE_VERSION_YIELD_VALUE_r33] = "_GUARD_CODE_VERSION_YIELD_VALUE_r33",
-    [_GUARD_CODE_VERSION__PUSH_FRAME] = "_GUARD_CODE_VERSION__PUSH_FRAME",
-    [_GUARD_CODE_VERSION__PUSH_FRAME_r00] = "_GUARD_CODE_VERSION__PUSH_FRAME_r00",
-    [_GUARD_CODE_VERSION__PUSH_FRAME_r11] = "_GUARD_CODE_VERSION__PUSH_FRAME_r11",
-    [_GUARD_CODE_VERSION__PUSH_FRAME_r22] = "_GUARD_CODE_VERSION__PUSH_FRAME_r22",
-    [_GUARD_CODE_VERSION__PUSH_FRAME_r33] = "_GUARD_CODE_VERSION__PUSH_FRAME_r33",
     [_GUARD_DORV_NO_DICT] = "_GUARD_DORV_NO_DICT",
     [_GUARD_DORV_NO_DICT_r01] = "_GUARD_DORV_NO_DICT_r01",
     [_GUARD_DORV_NO_DICT_r11] = "_GUARD_DORV_NO_DICT_r11",
@@ -5368,26 +5275,6 @@ const char *const _PyOpcode_uop_name[MAX_UOP_REGS_ID+1] = {
     [_GUARD_GLOBALS_VERSION_r11] = "_GUARD_GLOBALS_VERSION_r11",
     [_GUARD_GLOBALS_VERSION_r22] = "_GUARD_GLOBALS_VERSION_r22",
     [_GUARD_GLOBALS_VERSION_r33] = "_GUARD_GLOBALS_VERSION_r33",
-    [_GUARD_IP_RETURN_GENERATOR] = "_GUARD_IP_RETURN_GENERATOR",
-    [_GUARD_IP_RETURN_GENERATOR_r00] = "_GUARD_IP_RETURN_GENERATOR_r00",
-    [_GUARD_IP_RETURN_GENERATOR_r11] = "_GUARD_IP_RETURN_GENERATOR_r11",
-    [_GUARD_IP_RETURN_GENERATOR_r22] = "_GUARD_IP_RETURN_GENERATOR_r22",
-    [_GUARD_IP_RETURN_GENERATOR_r33] = "_GUARD_IP_RETURN_GENERATOR_r33",
-    [_GUARD_IP_RETURN_VALUE] = "_GUARD_IP_RETURN_VALUE",
-    [_GUARD_IP_RETURN_VALUE_r00] = "_GUARD_IP_RETURN_VALUE_r00",
-    [_GUARD_IP_RETURN_VALUE_r11] = "_GUARD_IP_RETURN_VALUE_r11",
-    [_GUARD_IP_RETURN_VALUE_r22] = "_GUARD_IP_RETURN_VALUE_r22",
-    [_GUARD_IP_RETURN_VALUE_r33] = "_GUARD_IP_RETURN_VALUE_r33",
-    [_GUARD_IP_YIELD_VALUE] = "_GUARD_IP_YIELD_VALUE",
-    [_GUARD_IP_YIELD_VALUE_r00] = "_GUARD_IP_YIELD_VALUE_r00",
-    [_GUARD_IP_YIELD_VALUE_r11] = "_GUARD_IP_YIELD_VALUE_r11",
-    [_GUARD_IP_YIELD_VALUE_r22] = "_GUARD_IP_YIELD_VALUE_r22",
-    [_GUARD_IP_YIELD_VALUE_r33] = "_GUARD_IP_YIELD_VALUE_r33",
-    [_GUARD_IP__PUSH_FRAME] = "_GUARD_IP__PUSH_FRAME",
-    [_GUARD_IP__PUSH_FRAME_r00] = "_GUARD_IP__PUSH_FRAME_r00",
-    [_GUARD_IP__PUSH_FRAME_r11] = "_GUARD_IP__PUSH_FRAME_r11",
-    [_GUARD_IP__PUSH_FRAME_r22] = "_GUARD_IP__PUSH_FRAME_r22",
-    [_GUARD_IP__PUSH_FRAME_r33] = "_GUARD_IP__PUSH_FRAME_r33",
     [_GUARD_IS_FALSE_POP] = "_GUARD_IS_FALSE_POP",
     [_GUARD_IS_FALSE_POP_r00] = "_GUARD_IS_FALSE_POP_r00",
     [_GUARD_IS_FALSE_POP_r10] = "_GUARD_IS_FALSE_POP_r10",
@@ -5663,8 +5550,11 @@ const char *const _PyOpcode_uop_name[MAX_UOP_REGS_ID+1] = {
     [_ITER_NEXT_TUPLE_r03] = "_ITER_NEXT_TUPLE_r03",
     [_ITER_NEXT_TUPLE_r13] = "_ITER_NEXT_TUPLE_r13",
     [_ITER_NEXT_TUPLE_r23] = "_ITER_NEXT_TUPLE_r23",
-    [_JUMP_TO_TOP] = "_JUMP_TO_TOP",
-    [_JUMP_TO_TOP_r00] = "_JUMP_TO_TOP_r00",
+    [_JUMP] = "_JUMP",
+    [_JUMP_r00] = "_JUMP_r00",
+    [_JUMP_r11] = "_JUMP_r11",
+    [_JUMP_r22] = "_JUMP_r22",
+    [_JUMP_r33] = "_JUMP_r33",
     [_LIST_APPEND] = "_LIST_APPEND",
     [_LIST_APPEND_r10] = "_LIST_APPEND_r10",
     [_LIST_EXTEND] = "_LIST_EXTEND",
@@ -5675,6 +5565,8 @@ const char *const _PyOpcode_uop_name[MAX_UOP_REGS_ID+1] = {
     [_LOAD_ATTR_CLASS_r11] = "_LOAD_ATTR_CLASS_r11",
     [_LOAD_ATTR_GETATTRIBUTE_OVERRIDDEN_FRAME] = "_LOAD_ATTR_GETATTRIBUTE_OVERRIDDEN_FRAME",
     [_LOAD_ATTR_GETATTRIBUTE_OVERRIDDEN_FRAME_r11] = "_LOAD_ATTR_GETATTRIBUTE_OVERRIDDEN_FRAME_r11",
+    [_LOAD_ATTR_GETATTRIBUTE_OVERRIDDEN_TIER_TWO] = "_LOAD_ATTR_GETATTRIBUTE_OVERRIDDEN_TIER_TWO",
+    [_LOAD_ATTR_GETATTRIBUTE_OVERRIDDEN_TIER_TWO_r11] = "_LOAD_ATTR_GETATTRIBUTE_OVERRIDDEN_TIER_TWO_r11",
     [_LOAD_ATTR_INSTANCE_VALUE] = "_LOAD_ATTR_INSTANCE_VALUE",
     [_LOAD_ATTR_INSTANCE_VALUE_r02] = "_LOAD_ATTR_INSTANCE_VALUE_r02",
     [_LOAD_ATTR_INSTANCE_VALUE_r12] = "_LOAD_ATTR_INSTANCE_VALUE_r12",
@@ -5702,6 +5594,8 @@ const char *const _PyOpcode_uop_name[MAX_UOP_REGS_ID+1] = {
     [_LOAD_ATTR_PROPERTY_FRAME_r11] = "_LOAD_ATTR_PROPERTY_FRAME_r11",
     [_LOAD_ATTR_PROPERTY_FRAME_r22] = "_LOAD_ATTR_PROPERTY_FRAME_r22",
     [_LOAD_ATTR_PROPERTY_FRAME_r33] = "_LOAD_ATTR_PROPERTY_FRAME_r33",
+    [_LOAD_ATTR_PROPERTY_TIER_TWO] = "_LOAD_ATTR_PROPERTY_TIER_TWO",
+    [_LOAD_ATTR_PROPERTY_TIER_TWO_r11] = "_LOAD_ATTR_PROPERTY_TIER_TWO_r11",
     [_LOAD_ATTR_SLOT] = "_LOAD_ATTR_SLOT",
     [_LOAD_ATTR_SLOT_r02] = "_LOAD_ATTR_SLOT_r02",
     [_LOAD_ATTR_SLOT_r12] = "_LOAD_ATTR_SLOT_r12",
@@ -5864,11 +5758,6 @@ const char *const _PyOpcode_uop_name[MAX_UOP_REGS_ID+1] = {
     [_MAKE_HEAP_SAFE_r11] = "_MAKE_HEAP_SAFE_r11",
     [_MAKE_HEAP_SAFE_r22] = "_MAKE_HEAP_SAFE_r22",
     [_MAKE_HEAP_SAFE_r33] = "_MAKE_HEAP_SAFE_r33",
-    [_MAKE_WARM] = "_MAKE_WARM",
-    [_MAKE_WARM_r00] = "_MAKE_WARM_r00",
-    [_MAKE_WARM_r11] = "_MAKE_WARM_r11",
-    [_MAKE_WARM_r22] = "_MAKE_WARM_r22",
-    [_MAKE_WARM_r33] = "_MAKE_WARM_r33",
     [_MAP_ADD] = "_MAP_ADD",
     [_MAP_ADD_r20] = "_MAP_ADD_r20",
     [_MATCH_CLASS] = "_MATCH_CLASS",
@@ -5942,17 +5831,6 @@ const char *const _PyOpcode_uop_name[MAX_UOP_REGS_ID+1] = {
     [_PY_FRAME_GENERAL_r01] = "_PY_FRAME_GENERAL_r01",
     [_PY_FRAME_KW] = "_PY_FRAME_KW",
     [_PY_FRAME_KW_r11] = "_PY_FRAME_KW_r11",
-    [_RECORD_3OS_GEN_FUNC] = "_RECORD_3OS_GEN_FUNC",
-    [_RECORD_4OS] = "_RECORD_4OS",
-    [_RECORD_BOUND_METHOD] = "_RECORD_BOUND_METHOD",
-    [_RECORD_CALLABLE] = "_RECORD_CALLABLE",
-    [_RECORD_CALLABLE_KW] = "_RECORD_CALLABLE_KW",
-    [_RECORD_CODE] = "_RECORD_CODE",
-    [_RECORD_NOS] = "_RECORD_NOS",
-    [_RECORD_NOS_GEN_FUNC] = "_RECORD_NOS_GEN_FUNC",
-    [_RECORD_NOS_TYPE] = "_RECORD_NOS_TYPE",
-    [_RECORD_TOS] = "_RECORD_TOS",
-    [_RECORD_TOS_TYPE] = "_RECORD_TOS_TYPE",
     [_REPLACE_WITH_TRUE] = "_REPLACE_WITH_TRUE",
     [_REPLACE_WITH_TRUE_r02] = "_REPLACE_WITH_TRUE_r02",
     [_REPLACE_WITH_TRUE_r12] = "_REPLACE_WITH_TRUE_r12",
@@ -6402,8 +6280,12 @@ int _PyUop_num_popped(int opcode, int oparg)
             return 2;
         case _BINARY_OP_SUBSCR_CHECK_FUNC:
             return 0;
+        case _BINARY_OP_SUBSCR_CHECK_FUNC_INLINE:
+            return 0;
         case _BINARY_OP_SUBSCR_INIT_CALL:
             return 3;
+        case _BINARY_OP_SUBSCR_TIER_TWO:
+            return 2;
         case _LIST_APPEND:
             return 1;
         case _SET_ADD:
@@ -6562,6 +6444,10 @@ int _PyUop_num_popped(int opcode, int oparg)
             return 1;
         case _LOAD_ATTR_GETATTRIBUTE_OVERRIDDEN_FRAME:
             return 1;
+        case _LOAD_ATTR_PROPERTY_TIER_TWO:
+            return 1;
+        case _LOAD_ATTR_GETATTRIBUTE_OVERRIDDEN_TIER_TWO:
+            return 1;
         case _GUARD_DORV_NO_DICT:
             return 0;
         case _STORE_ATTR_INSTANCE_VALUE:
@@ -6678,6 +6564,12 @@ int _PyUop_num_popped(int opcode, int oparg)
             return 1;
         case _MAYBE_EXPAND_METHOD:
             return 0;
+        case _CALL_TIER_TWO:
+            return 2 + oparg;
+        case _CALL_INIT_TIER_TWO:
+            return 2 + oparg;
+        case _CALL_KW_TIER_TWO:
+            return 3 + oparg;
         case _PY_FRAME_GENERAL:
             return 2 + oparg;
         case _CHECK_FUNCTION_VERSION:
@@ -6878,7 +6770,7 @@ int _PyUop_num_popped(int opcode, int oparg)
             return 1;
         case _GUARD_IS_NOT_NONE_POP:
             return 1;
-        case _JUMP_TO_TOP:
+        case _JUMP:
             return 0;
         case _SET_IP:
             return 0;
@@ -6886,7 +6778,7 @@ int _PyUop_num_popped(int opcode, int oparg)
             return 0;
         case _SAVE_RETURN_OFFSET:
             return 0;
-        case _EXIT_TRACE:
+        case _EXIT:
             return 0;
         case _DYNAMIC_EXIT:
             return 0;
@@ -6900,8 +6792,6 @@ int _PyUop_num_popped(int opcode, int oparg)
             return 0;
         case _START_EXECUTOR:
             return 0;
-        case _MAKE_WARM:
-            return 0;
         case _FATAL_ERROR:
             return 0;
         case _DEOPT:
@@ -6913,48 +6803,6 @@ int _PyUop_num_popped(int opcode, int oparg)
         case _SPILL_OR_RELOAD:
             return 0;
         case _TIER2_RESUME_CHECK:
-            return 0;
-        case _COLD_EXIT:
-            return 0;
-        case _COLD_DYNAMIC_EXIT:
-            return 0;
-        case _GUARD_CODE_VERSION__PUSH_FRAME:
-            return 0;
-        case _GUARD_CODE_VERSION_YIELD_VALUE:
-            return 0;
-        case _GUARD_CODE_VERSION_RETURN_VALUE:
-            return 0;
-        case _GUARD_CODE_VERSION_RETURN_GENERATOR:
-            return 0;
-        case _GUARD_IP__PUSH_FRAME:
-            return 0;
-        case _GUARD_IP_YIELD_VALUE:
-            return 0;
-        case _GUARD_IP_RETURN_VALUE:
-            return 0;
-        case _GUARD_IP_RETURN_GENERATOR:
-            return 0;
-        case _RECORD_TOS:
-            return 0;
-        case _RECORD_TOS_TYPE:
-            return 0;
-        case _RECORD_NOS:
-            return 0;
-        case _RECORD_NOS_TYPE:
-            return 0;
-        case _RECORD_NOS_GEN_FUNC:
-            return 0;
-        case _RECORD_3OS_GEN_FUNC:
-            return 0;
-        case _RECORD_4OS:
-            return 0;
-        case _RECORD_CALLABLE:
-            return 0;
-        case _RECORD_CALLABLE_KW:
-            return 0;
-        case _RECORD_BOUND_METHOD:
-            return 0;
-        case _RECORD_CODE:
             return 0;
         default:
             return -1;

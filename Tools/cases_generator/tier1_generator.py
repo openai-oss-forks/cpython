@@ -50,7 +50,7 @@ def declare_variables(inst: Instruction, out: CWriter) -> None:
         raise analysis_error(ex.args[0], inst.where) from None
     seen = {"unused"}
     for part in inst.parts:
-        if not isinstance(part, Uop) or part.properties.records_value:
+        if not isinstance(part, Uop):
             continue
         for var in part.stack.inputs:
             if var.used and var.name not in seen:
@@ -129,6 +129,10 @@ def uses_this(inst: Instruction) -> bool:
                     and (tkn.text in {"DEOPT_IF", "EXIT_IF", "AT_END_EXIT_IF"})):
                 return True
     return False
+
+
+def pushes_frame(inst: Instruction) -> bool:
+    return any(isinstance(part, Uop) and part.name == "_PUSH_FRAME" for part in inst.parts)
 
 
 UNKNOWN_OPCODE_HANDLER ="""\
@@ -258,15 +262,17 @@ def generate_tier1_cases(
         offset = 1  # The instruction itself
         stack = Stack()
         for part in inst.parts:
-            if part.properties.records_value:
-                continue
             # Only emit braces if more than one uop
             insert_braces = len([p for p in inst.parts if isinstance(p, Uop)]) > 1
             reachable, offset, stack = write_uop(part, emitter, offset, stack, inst, insert_braces)
         out.start_line()
         if reachable: # type: ignore[possibly-undefined]
             stack.flush(out)
-            out.emit("DISPATCH();\n")
+            if pushes_frame(inst):
+                stack.emit_spill(out)
+                out.emit("JUMP_TO_LABEL(dispatch_frame);\n")
+            else:
+                out.emit("DISPATCH();\n")
         out.start_line()
         out.emit("}")
         out.emit("\n")

@@ -9,22 +9,15 @@ extern "C" {
 #endif
 
 #include <stdbool.h>
-#include "pycore_uop.h"  // UOP_MAX_TRACE_LENGTH
 
 #define ABSTRACT_INTERP_STACK_SIZE 256
 #define ABSTRACT_INTERP_LOCALS_SIZE 512
 
+// The symbol arena is deliberately bounded. Exhaustion falls back to tier 1.
+#define TY_ARENA_SIZE 12550
 
-#define TY_ARENA_SIZE (UOP_MAX_TRACE_LENGTH * 5)
-
-// Need extras for root frame and for overflow frame (see TRACE_STACK_PUSH())
+// Includes the root frame and nested inlined frames.
 #define MAX_ABSTRACT_FRAME_DEPTH (16)
-
-// The maximum number of side exits that we can take before requiring forward
-// progress (and inserting a new ENTER_EXECUTOR instruction). In practice, this
-// is the "maximum amount of polymorphism" that an isolated trace tree can
-// handle before rejoining the rest of the program.
-#define MAX_CHAIN_DEPTH 4
 
 /* Symbols */
 /* See explanation in optimizer_symbols.c */
@@ -42,9 +35,6 @@ typedef enum _JitSymType {
     JIT_SYM_TRUTHINESS_TAG = 10,
     JIT_SYM_COMPACT_INT = 11,
     JIT_SYM_PREDICATE_TAG = 12,
-    JIT_SYM_RECORDED_VALUE_TAG = 13,
-    JIT_SYM_RECORDED_TYPE_TAG = 14,
-    JIT_SYM_RECORDED_GEN_FUNC_TAG = 15,
 } JitSymType;
 
 typedef struct _jit_opt_known_class {
@@ -57,11 +47,6 @@ typedef struct _jit_opt_known_version {
     uint8_t tag;
     uint32_t version;
 } JitOptKnownVersion;
-
-typedef struct _jit_opt_known_func_version {
-    uint8_t tag;
-    uint32_t func_version;
-} JitOptKnownFuncVersion;
 
 typedef struct _jit_opt_known_value {
     uint8_t tag;
@@ -96,24 +81,6 @@ typedef struct {
     uint16_t rhs;
 } JitOptPredicate;
 
-typedef struct _jit_opt_recorded_value {
-    uint8_t tag;
-    bool known_type;
-    PyObject *value;
-} JitOptRecordedValue;
-
-typedef struct _jit_opt_recorded_type {
-    uint8_t tag;
-    PyTypeObject *type;
-} JitOptRecordedType;
-
-/* Represents a generator, but we record the
- * function as the generator is emphemeral */
-typedef struct _jit_opt_recorded_gen_func {
-    uint8_t tag;
-    PyFunctionObject *func;
-} JitOptRecordedGenFunc;
-
 typedef struct {
     uint8_t tag;
 } JitOptCompactInt;
@@ -123,14 +90,10 @@ typedef union _jit_opt_symbol {
     JitOptKnownClass cls;
     JitOptKnownValue value;
     JitOptKnownVersion version;
-    JitOptKnownFuncVersion func_version;
     JitOptTuple tuple;
     JitOptTruthiness truthiness;
     JitOptCompactInt compact;
     JitOptPredicate predicate;
-    JitOptRecordedValue recorded_value;
-    JitOptRecordedType recorded_type;
-    JitOptRecordedGenFunc recorded_gen_func;
 } JitOptSymbol;
 
 // This mimics the _PyStackRef API
@@ -145,7 +108,6 @@ typedef struct _Py_UOpsAbstractFrame {
     // Max stacklen
     int stack_len;
     int locals_len;
-    bool caller; // We have made a call from this frame during the trace
     bool is_c_recursion_checked;
     JitOptRef callable;
     PyFunctionObject *func;

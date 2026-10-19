@@ -28,7 +28,9 @@ _Py_CODEUNIT *_PyJIT_Entry(
     _PyStackRef *stack_pointer, PyThreadState *tstate
 );
 
-int _PyJIT_Compile(_PyExecutorObject *executor, const _PyUOpInstruction *trace, size_t length);
+// Compile `uops` into `executor`. On success, the executor owns the generated
+// code until _PyJIT_Free() is called. On failure, leave it unchanged.
+int _PyJIT_Compile(_PyExecutorObject *executor, const _PyUOpInstruction *uops, size_t length);
 void _PyJIT_Free(_PyExecutorObject *executor);
 PyAPI_FUNC(int) _PyJIT_AddressInJitCode(PyInterpreterState *interp, uintptr_t addr);
 PyAPI_FUNC(void) _Py_jit_assert_within_stack_bounds(_PyInterpreterFrame *frame, _PyStackRef *stack_pointer, int lineno);

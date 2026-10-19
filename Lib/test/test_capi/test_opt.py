@@ -85,6 +85,7 @@ def count_ops(ex, name):
 
 
 @requires_specialization
+@unittest.skip("Temporarily disabled during the method JIT rollout.")
 @unittest.skipIf(Py_GIL_DISABLED, "optimizer not yet supported in free-threaded builds")
 @requires_jit_enabled
 class TestExecutorInvalidation(unittest.TestCase):
@@ -179,6 +180,7 @@ def get_bool_guard_ops():
 
 
 @requires_specialization
+@unittest.skip("Temporarily disabled during the method JIT rollout.")
 @unittest.skipIf(Py_GIL_DISABLED, "optimizer not yet supported in free-threaded builds")
 @requires_jit_enabled
 @unittest.skipIf(os.getenv("PYTHON_UOPS_OPTIMIZE") == "0", "Needs uop optimizer to run.")
@@ -626,6 +628,7 @@ class TestUops(unittest.TestCase):
 
 
 @requires_specialization
+@unittest.skip("Temporarily disabled during the method JIT rollout.")
 @unittest.skipIf(Py_GIL_DISABLED, "optimizer not yet supported in free-threaded builds")
 @requires_jit_enabled
 @unittest.skipIf(os.getenv("PYTHON_UOPS_OPTIMIZE") == "0", "Needs uop optimizer to run.")

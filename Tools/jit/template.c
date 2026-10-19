@@ -82,25 +82,17 @@
 #undef CURRENT_TARGET
 #define CURRENT_TARGET() (_target)
 
-#undef TIER2_TO_TIER2
-#define TIER2_TO_TIER2(EXECUTOR)                                           \
-do {                                                                       \
-    OPT_STAT_INC(traces_executed);                                         \
-    _PyExecutorObject *_executor = (EXECUTOR);                             \
-    jit_func_preserve_none jitted = _executor->jit_code;                   \
-    __attribute__((musttail)) return jitted(_executor, frame, stack_pointer, tstate,  \
-    _tos_cache0, _tos_cache1, _tos_cache2); \
-} while (0)
-
 #undef GOTO_TIER_ONE_SETUP
 #define GOTO_TIER_ONE_SETUP \
     tstate->current_executor = NULL;                              \
     _PyFrame_SetStackPointer(frame, stack_pointer);
 
 #undef LOAD_IP
-#define LOAD_IP(UNUSED) \
-    do {                \
-    } while (0)
+#define LOAD_IP(OFFSET)            \
+do {                               \
+    frame->instr_ptr += (OFFSET);  \
+    next_instr = frame->instr_ptr; \
+} while (0)
 
 #undef LLTRACE_RESUME_FRAME
 #ifdef Py_DEBUG

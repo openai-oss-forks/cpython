@@ -4,12 +4,10 @@
 
 #include "opcode.h"
 #include "pycore_interp.h"
-#include "pycore_backoff.h"
-#include "pycore_bitutils.h"        // _Py_popcount32()
-#include "pycore_ceval.h"       // _Py_set_eval_breaker_bit
 #include "pycore_code.h"            // _Py_GetBaseCodeUnit
+#include "pycore_function.h"
 #include "pycore_interpframe.h"
-#include "pycore_object.h"          // _PyObject_GC_UNTRACK()
+#include "pycore_object.h"          // _PyObject_XDecRefDelayed()
 #include "pycore_opcode_metadata.h" // _PyOpcode_OpName[]
 #include "pycore_opcode_utils.h"  // MAX_REAL_OPCODE
 #include "pycore_optimizer.h"     // _Py_uop_analyze_and_optimize()
@@ -26,194 +24,104 @@
 #include "pycore_uop_metadata.h" // Uop tables
 #undef NEED_OPCODE_METADATA
 
-#define MAX_EXECUTORS_SIZE 256
-
-// Trace too short, no progress:
-// _START_EXECUTOR
-// _MAKE_WARM
-// _CHECK_VALIDITY
-// _SET_IP
-// is 4-5 instructions.
-#define CODE_SIZE_NO_PROGRESS 5
-// We start with _START_EXECUTOR, _MAKE_WARM
-#define CODE_SIZE_EMPTY 2
-
 #define _PyExecutorObject_CAST(op)  ((_PyExecutorObject *)(op))
 
-#ifndef Py_GIL_DISABLED
 static bool
-has_space_for_executor(PyCodeObject *code, _Py_CODEUNIT *instr)
+can_compile_code(PyCodeObject *code)
 {
-    if (code == (PyCodeObject *)&_Py_InitCleanup) {
-        return false;
-    }
-    if (instr->op.code == ENTER_EXECUTOR) {
-        return true;
-    }
-    if (code->co_executors == NULL) {
-        return true;
-    }
-    return code->co_executors->size < MAX_EXECUTORS_SIZE;
+    return code != (PyCodeObject *)&_Py_InitCleanup &&
+           _PyCode_IsJITEligible(code) &&
+           _PyCode_GetExecutor(code) == NULL;
 }
-
-static int32_t
-get_index_for_executor(PyCodeObject *code, _Py_CODEUNIT *instr)
-{
-    if (instr->op.code == ENTER_EXECUTOR) {
-        return instr->op.arg;
-    }
-    _PyExecutorArray *old = code->co_executors;
-    int size = 0;
-    int capacity = 0;
-    if (old != NULL) {
-        size = old->size;
-        capacity = old->capacity;
-        assert(size < MAX_EXECUTORS_SIZE);
-    }
-    assert(size <= capacity);
-    if (size == capacity) {
-        /* Array is full. Grow array */
-        int new_capacity = capacity ? capacity * 2 : 4;
-        _PyExecutorArray *new = PyMem_Realloc(
-            old,
-            offsetof(_PyExecutorArray, executors) +
-            new_capacity * sizeof(_PyExecutorObject *));
-        if (new == NULL) {
-            return -1;
-        }
-        new->capacity = new_capacity;
-        new->size = size;
-        code->co_executors = new;
-    }
-    assert(size < code->co_executors->capacity);
-    return size;
-}
-
-static void
-insert_executor(PyCodeObject *code, _Py_CODEUNIT *instr, int index, _PyExecutorObject *executor)
-{
-    Py_INCREF(executor);
-    if (instr->op.code == ENTER_EXECUTOR) {
-        assert(index == instr->op.arg);
-        _Py_ExecutorDetach(code->co_executors->executors[index]);
-    }
-    else {
-        assert(code->co_executors->size == index);
-        assert(code->co_executors->capacity > index);
-        code->co_executors->size++;
-    }
-    executor->vm_data.opcode = instr->op.code;
-    executor->vm_data.oparg = instr->op.arg;
-    executor->vm_data.code = code;
-    executor->vm_data.index = (int)(instr - _PyCode_CODE(code));
-    code->co_executors->executors[index] = executor;
-    assert(index < MAX_EXECUTORS_SIZE);
-    instr->op.code = ENTER_EXECUTOR;
-    instr->op.arg = index;
-}
-#endif // Py_GIL_DISABLED
 
 static _PyExecutorObject *
-make_executor_from_uops(_PyThreadStateImpl *tstate, _PyUOpInstruction *buffer, int length, const _PyBloomFilter *dependencies);
+make_executor_from_uops(_PyUOpInstruction *buffer, int length, const _PyBloomFilter *dependencies, PyCodeObject *code);
 
 static int
-uop_optimize(_PyInterpreterFrame *frame, PyThreadState *tstate,
-             _PyExecutorObject **exec_ptr,
-             bool progress_needed);
+link_executor(_PyExecutorObject *executor, const _PyBloomFilter *bloom);
 
-/* Returns 1 if optimized, 0 if not optimized, and -1 for an error.
- * If optimized, *executor_ptr contains a new reference to the executor
- */
+static int
+uop_optimize(_PyInterpreterFrame *frame, _Py_CODEUNIT *bytecode, _PyExecutorObject **executor_ptr);
+
 // gh-137573: inlining this function causes stack overflows
 Py_NO_INLINE int
-_PyOptimizer_Optimize(
-    _PyInterpreterFrame *frame, PyThreadState *tstate)
+_PyOptimizer_Optimize(_PyInterpreterFrame *frame, _PyExecutorObject **executor_ptr)
 {
-    _PyThreadStateImpl *_tstate = (_PyThreadStateImpl *)tstate;
     PyInterpreterState *interp = _PyInterpreterState_GET();
+    PyCodeObject *code = _PyFrame_GetCode(frame);
+    assert(PyCode_Check(code));
+    assert(_PyFrame_GetStackPointer(frame) == _PyFrame_Stackbase(frame));
     if (!interp->jit) {
-        // gh-140936: It is possible that interp->jit will become false during
-        // interpreter finalization. However, the specialized JUMP_BACKWARD_JIT
-        // instruction may still be present. In this case, we should
-        // return immediately without optimization.
         return 0;
     }
-    _PyExecutorObject *prev_executor = _tstate->jit_tracer_state->initial_state.executor;
-    if (prev_executor != NULL && !prev_executor->vm_data.valid) {
-        // gh-143604: If we are a side exit executor and the original executor is no
-        // longer valid, don't compile to prevent a reference leak.
+    if (!can_compile_code(code)) {
         return 0;
     }
+#ifdef Py_GIL_DISABLED
+    FT_MUTEX_LOCK(&interp->jit_mutex);
+    if (!can_compile_code(code) || !_PyCode_BeginJIT(code)) {
+        FT_MUTEX_UNLOCK(&interp->jit_mutex);
+        return 0;
+    }
+#else
     assert(!interp->compiling);
-    assert(_tstate->jit_tracer_state->initial_state.stack_depth >= 0);
-#ifndef Py_GIL_DISABLED
-    assert(_tstate->jit_tracer_state->initial_state.func != NULL);
     interp->compiling = true;
-    // The first executor in a chain and the MAX_CHAIN_DEPTH'th executor *must*
-    // make progress in order to avoid infinite loops or excessively-long
-    // side-exit chains. We can only insert the executor into the bytecode if
-    // this is true, since a deopt won't infinitely re-enter the executor:
-    int chain_depth = _tstate->jit_tracer_state->initial_state.chain_depth;
-    chain_depth %= MAX_CHAIN_DEPTH;
-    bool progress_needed = chain_depth == 0;
-    PyCodeObject *code = (PyCodeObject *)_tstate->jit_tracer_state->initial_state.code;
-    _Py_CODEUNIT *start = _tstate->jit_tracer_state->initial_state.start_instr;
-    if (progress_needed && !has_space_for_executor(code, start)) {
+    if (!_PyCode_BeginJIT(code)) {
         interp->compiling = false;
         return 0;
     }
+#endif
+    uintptr_t instrumentation_version = FT_ATOMIC_LOAD_UINTPTR_ACQUIRE(code->_co_instrumentation_version);
     _PyExecutorObject *executor;
-    int err = uop_optimize(frame, tstate, &executor, progress_needed);
-    if (err <= 0) {
-        interp->compiling = false;
-        return err;
+    int result = uop_optimize(frame, _PyFrame_GetBytecode(frame), &executor);
+    if (result <= 0) {
+        goto done;
     }
     assert(executor != NULL);
-    if (progress_needed) {
-        int index = get_index_for_executor(code, start);
-        if (index < 0) {
-            /* Out of memory. Don't raise and assume that the
-             * error will show up elsewhere.
-             *
-             * If an optimizer has already produced an executor,
-             * it might get confused by the executor disappearing,
-             * but there is not much we can do about that here. */
-            Py_DECREF(executor);
-            interp->compiling = false;
-            return 0;
-        }
-        insert_executor(code, start, index, executor);
-    }
-    executor->vm_data.chain_depth = chain_depth;
-    assert(executor->vm_data.valid);
-    _PyExitData *exit = _tstate->jit_tracer_state->initial_state.exit;
-    if (exit != NULL && !progress_needed) {
-        exit->executor = executor;
-    }
-    else {
-        // An executor inserted into the code object now has a strong reference
-        // to it from the code object. Thus, we don't need this reference anymore.
-        Py_DECREF(executor);
-    }
-    interp->compiling = false;
-    return 1;
-#else
-    return 0;
+    bool publish = false;
+    Py_BEGIN_CRITICAL_SECTION(code);
+    FT_MUTEX_LOCK(&interp->executor_mutex);
+    uintptr_t current_instrumentation_version = FT_ATOMIC_LOAD_UINTPTR_ACQUIRE(code->_co_instrumentation_version);
+    if (_PyCode_GetJITCounter(code) == _Py_JIT_COUNTER_COMPILING &&
+        _PyExecutor_IsValid(executor) &&
+        instrumentation_version == current_instrumentation_version &&
+        _PyCode_GetExecutor(code) == NULL)
+    {
+#ifdef Py_GIL_DISABLED
+        // Frame entry acquires co_executor with _Py_XGetRef().
+        _PyObject_SetMaybeWeakref((PyObject *)executor);
 #endif
+        _PyCode_DisableJIT(code);
+        _PyCode_SetExecutor(code, (_PyExecutorObject *)Py_NewRef(executor));
+        publish = true;
+    }
+    FT_MUTEX_UNLOCK(&interp->executor_mutex);
+    Py_END_CRITICAL_SECTION();
+    if (!publish || !_PyExecutor_IsValid(executor)) {
+        _Py_ExecutorInvalidate(executor);
+        Py_DECREF(executor);
+        result = 0;
+        goto done;
+    }
+    assert(_PyExecutor_IsValid(executor));
+    *executor_ptr = executor;
+    result = 1;
+done:
+    _PyCode_FinishJIT(code);
+#ifdef Py_GIL_DISABLED
+    FT_MUTEX_UNLOCK(&interp->jit_mutex);
+#else
+    interp->compiling = false;
+#endif
+    return result;
 }
 
 static _PyExecutorObject *
 get_executor_lock_held(PyCodeObject *code, int offset)
 {
-    int code_len = (int)Py_SIZE(code);
-    for (int i = 0 ; i < code_len;) {
-        if (_PyCode_CODE(code)[i].op.code == ENTER_EXECUTOR && i*2 == offset) {
-            int oparg = _PyCode_CODE(code)[i].op.arg;
-            _PyExecutorObject *res = code->co_executors->executors[oparg];
-            Py_INCREF(res);
-            return res;
-        }
-        i += _PyInstruction_GetLength(code, i);
+    _PyExecutorObject *executor = _PyCode_GetExecutor(code);
+    if (offset == 0 && executor != NULL) {
+        return (_PyExecutorObject *)Py_NewRef(executor);
     }
     PyErr_SetString(PyExc_ValueError, "no executor at given byte offset");
     return NULL;
@@ -232,109 +140,30 @@ _Py_GetExecutor(PyCodeObject *code, int offset)
 static PyObject *
 is_valid(PyObject *self, PyObject *Py_UNUSED(ignored))
 {
-    return PyBool_FromLong(((_PyExecutorObject *)self)->vm_data.valid);
-}
-
-static PyObject *
-get_opcode(PyObject *self, PyObject *Py_UNUSED(ignored))
-{
-    return PyLong_FromUnsignedLong(((_PyExecutorObject *)self)->vm_data.opcode);
-}
-
-static PyObject *
-get_oparg(PyObject *self, PyObject *Py_UNUSED(ignored))
-{
-    return PyLong_FromUnsignedLong(((_PyExecutorObject *)self)->vm_data.oparg);
+    return PyBool_FromLong(_PyExecutor_IsValid((_PyExecutorObject *)self));
 }
 
 ///////////////////// Experimental UOp Optimizer /////////////////////
 
-static int executor_clear(PyObject *executor);
-
-void
-_PyExecutor_Free(_PyExecutorObject *self)
+static void
+executor_free(_PyExecutorObject *self)
 {
 #ifdef _Py_JIT
     _PyJIT_Free(self);
 #endif
-    PyObject_GC_Del(self);
+    Py_XDECREF(self->code_weakref);
+    PyObject_Free(self);
 }
 
-static void executor_invalidate(PyObject *op);
+static void executor_invalidate(_PyExecutorObject *executor);
 
 static void
-executor_clear_exits(_PyExecutorObject *executor)
+uop_dealloc(PyObject *op)
 {
-    _PyExecutorObject *cold = _PyExecutor_GetColdExecutor();
-    _PyExecutorObject *cold_dynamic = _PyExecutor_GetColdDynamicExecutor();
-    for (uint32_t i = 0; i < executor->exit_count; i++) {
-        _PyExitData *exit = &executor->exits[i];
-        exit->temperature = initial_unreachable_backoff_counter();
-        _PyExecutorObject *old = executor->exits[i].executor;
-        exit->executor = exit->is_dynamic ? cold_dynamic : cold;
-        Py_DECREF(old);
-    }
-}
-
-
-void
-_Py_ClearExecutorDeletionList(PyInterpreterState *interp)
-{
-    if (interp->executor_deletion_list_head == NULL) {
-        return;
-    }
-    _PyRuntimeState *runtime = &_PyRuntime;
-    HEAD_LOCK(runtime);
-    PyThreadState* ts = PyInterpreterState_ThreadHead(interp);
-    while (ts) {
-        _PyExecutorObject *current = (_PyExecutorObject *)ts->current_executor;
-        Py_XINCREF(current);
-        ts = ts->next;
-    }
-    HEAD_UNLOCK(runtime);
-    _PyExecutorObject *keep_list = NULL;
-    do {
-        _PyExecutorObject *exec = interp->executor_deletion_list_head;
-        interp->executor_deletion_list_head = exec->vm_data.links.next;
-        if (Py_REFCNT(exec) == 0) {
-            _PyExecutor_Free(exec);
-        } else {
-            exec->vm_data.links.next = keep_list;
-            keep_list = exec;
-        }
-    } while (interp->executor_deletion_list_head != NULL);
-    interp->executor_deletion_list_head = keep_list;
-    HEAD_LOCK(runtime);
-    ts = PyInterpreterState_ThreadHead(interp);
-    while (ts) {
-        _PyExecutorObject *current = (_PyExecutorObject *)ts->current_executor;
-        if (current != NULL) {
-            Py_DECREF((PyObject *)current);
-        }
-        ts = ts->next;
-    }
-    HEAD_UNLOCK(runtime);
-}
-
-static void
-add_to_pending_deletion_list(_PyExecutorObject *self)
-{
-    if (self->vm_data.pending_deletion) {
-        return;
-    }
-    self->vm_data.pending_deletion = 1;
-    PyInterpreterState *interp = PyInterpreterState_Get();
-    self->vm_data.links.previous = NULL;
-    self->vm_data.links.next = interp->executor_deletion_list_head;
-    interp->executor_deletion_list_head = self;
-}
-
-static void
-uop_dealloc(PyObject *op) {
     _PyExecutorObject *self = _PyExecutorObject_CAST(op);
-    executor_invalidate(op);
-    assert(self->vm_data.code == NULL);
-    add_to_pending_deletion_list(self);
+    assert(!_PyExecutor_IsValid(self));
+    assert(self->bloom_array_idx == -1);
+    executor_free(self);
 }
 
 const char *
@@ -399,7 +228,7 @@ uop_item(PyObject *op, Py_ssize_t index)
         PyErr_SetNone(PyExc_IndexError);
         return NULL;
     }
-    int opcode = self->trace[index].opcode;
+    int opcode = self->uops[index].opcode;
     int base_opcode = _PyUop_Uncached[opcode];
     const char *name = _PyUOpName(base_opcode);
     if (name == NULL) {
@@ -409,18 +238,18 @@ uop_item(PyObject *op, Py_ssize_t index)
     if (oname == NULL) {
         return NULL;
     }
-    PyObject *oparg = PyLong_FromUnsignedLong(self->trace[index].oparg);
+    PyObject *oparg = PyLong_FromUnsignedLong(self->uops[index].oparg);
     if (oparg == NULL) {
         Py_DECREF(oname);
         return NULL;
     }
-    PyObject *target = PyLong_FromUnsignedLong(self->trace[index].target);
+    PyObject *target = PyLong_FromUnsignedLong(self->uops[index].target);
     if (target == NULL) {
         Py_DECREF(oparg);
         Py_DECREF(oname);
         return NULL;
     }
-    PyObject *operand = PyLong_FromUnsignedLongLong(self->trace[index].operand0);
+    PyObject *operand = PyLong_FromUnsignedLongLong(self->uops[index].operand0);
     if (operand == NULL) {
         Py_DECREF(target);
         Py_DECREF(oparg);
@@ -435,16 +264,6 @@ PySequenceMethods uop_as_sequence = {
     .sq_length = uop_len,
     .sq_item = uop_item,
 };
-
-static int
-executor_traverse(PyObject *o, visitproc visit, void *arg)
-{
-    _PyExecutorObject *executor = _PyExecutorObject_CAST(o);
-    for (uint32_t i = 0; i < executor->exit_count; i++) {
-        Py_VISIT(executor->exits[i].executor);
-    }
-    return 0;
-}
 
 static PyObject *
 get_jit_code(PyObject *self, PyObject *Py_UNUSED(ignored))
@@ -464,29 +283,18 @@ get_jit_code(PyObject *self, PyObject *Py_UNUSED(ignored))
 static PyMethodDef uop_executor_methods[] = {
     { "is_valid", is_valid, METH_NOARGS, NULL },
     { "get_jit_code", get_jit_code, METH_NOARGS, NULL},
-    { "get_opcode", get_opcode, METH_NOARGS, NULL },
-    { "get_oparg", get_oparg, METH_NOARGS, NULL },
     { NULL, NULL },
 };
-
-static int
-executor_is_gc(PyObject *o)
-{
-    return !_Py_IsImmortal(o);
-}
 
 PyTypeObject _PyUOpExecutor_Type = {
     PyVarObject_HEAD_INIT(&PyType_Type, 0)
     .tp_name = "uop_executor",
-    .tp_basicsize = offsetof(_PyExecutorObject, exits),
+    .tp_basicsize = offsetof(_PyExecutorObject, uops),
     .tp_itemsize = 1,
-    .tp_flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_DISALLOW_INSTANTIATION | Py_TPFLAGS_HAVE_GC,
+    .tp_flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_DISALLOW_INSTANTIATION,
     .tp_dealloc = uop_dealloc,
     .tp_as_sequence = &uop_as_sequence,
     .tp_methods = uop_executor_methods,
-    .tp_traverse = executor_traverse,
-    .tp_clear = executor_clear,
-    .tp_is_gc = executor_is_gc,
 };
 
 /* TO DO -- Generate these tables */
@@ -504,57 +312,6 @@ _PyUOp_Replacements[MAX_UOP_ID + 1] = {
     [_SEND_ASYNC_GEN] = _SEND_ASYNC_GEN_TIER_TWO,
 };
 
-static const uint8_t
-is_for_iter_test[MAX_UOP_ID + 1] = {
-    [_GUARD_NOT_EXHAUSTED_RANGE] = 1,
-    [_GUARD_NOT_EXHAUSTED_LIST] = 1,
-    [_GUARD_NOT_EXHAUSTED_TUPLE] = 1,
-    [_FOR_ITER_TIER_TWO] = 1,
-    [_ITER_NEXT_INLINE] = 1,
-};
-
-static const uint16_t
-BRANCH_TO_GUARD[4][2] = {
-    [POP_JUMP_IF_FALSE - POP_JUMP_IF_FALSE][0] = _GUARD_IS_TRUE_POP,
-    [POP_JUMP_IF_FALSE - POP_JUMP_IF_FALSE][1] = _GUARD_IS_FALSE_POP,
-    [POP_JUMP_IF_TRUE - POP_JUMP_IF_FALSE][0] = _GUARD_IS_FALSE_POP,
-    [POP_JUMP_IF_TRUE - POP_JUMP_IF_FALSE][1] = _GUARD_IS_TRUE_POP,
-    [POP_JUMP_IF_NONE - POP_JUMP_IF_FALSE][0] = _GUARD_IS_NOT_NONE_POP,
-    [POP_JUMP_IF_NONE - POP_JUMP_IF_FALSE][1] = _GUARD_IS_NONE_POP,
-    [POP_JUMP_IF_NOT_NONE - POP_JUMP_IF_FALSE][0] = _GUARD_IS_NONE_POP,
-    [POP_JUMP_IF_NOT_NONE - POP_JUMP_IF_FALSE][1] = _GUARD_IS_NOT_NONE_POP,
-};
-
-static const uint16_t
-guard_ip_uop[MAX_UOP_ID + 1] = {
-    [_PUSH_FRAME] = _GUARD_IP__PUSH_FRAME,
-    [_RETURN_GENERATOR] = _GUARD_IP_RETURN_GENERATOR,
-    [_RETURN_VALUE] = _GUARD_IP_RETURN_VALUE,
-    [_YIELD_VALUE] = _GUARD_IP_YIELD_VALUE,
-};
-
-static const uint16_t
-guard_code_version_uop[MAX_UOP_ID + 1] = {
-    [_PUSH_FRAME] = _GUARD_CODE_VERSION__PUSH_FRAME,
-    [_RETURN_GENERATOR] = _GUARD_CODE_VERSION_RETURN_GENERATOR,
-    [_RETURN_VALUE] = _GUARD_CODE_VERSION_RETURN_VALUE,
-    [_YIELD_VALUE] = _GUARD_CODE_VERSION_YIELD_VALUE,
-};
-
-static const uint16_t
-dynamic_exit_uop[MAX_UOP_ID + 1] = {
-    [_GUARD_IP__PUSH_FRAME] = 1,
-    [_GUARD_IP_RETURN_GENERATOR] = 1,
-    [_GUARD_IP_RETURN_VALUE] = 1,
-    [_GUARD_IP_YIELD_VALUE] = 1,
-    [_GUARD_CODE_VERSION__PUSH_FRAME] = 1,
-    [_GUARD_CODE_VERSION_RETURN_GENERATOR] = 1,
-    [_GUARD_CODE_VERSION_RETURN_VALUE] = 1,
-    [_GUARD_CODE_VERSION_YIELD_VALUE] = 1,
-};
-
-
-
 #ifdef Py_DEBUG
 #define DPRINTF(level, ...) \
     if (lltrace >= (level)) { printf(__VA_ARGS__); }
@@ -562,738 +319,913 @@ dynamic_exit_uop[MAX_UOP_ID + 1] = {
 #define DPRINTF(level, ...)
 #endif
 
-
-static inline void
-add_to_trace(
-    _PyJitTracerState *tracer,
-    uint16_t opcode,
-    uint16_t oparg,
-    uint64_t operand,
-    uint32_t target)
+static inline int
+add_uop(_PyUOpInstruction *buffer, int length, uint16_t opcode, uint16_t oparg,
+        uint64_t operand, uint32_t target)
 {
-    _PyJitUopBuffer *trace = &tracer->code_buffer;
-    _PyUOpInstruction *inst = trace->next;
-    inst->opcode = opcode;
-    inst->format = UOP_FORMAT_TARGET;
-    inst->target = target;
-    inst->oparg = oparg;
-    inst->operand0 = operand;
+    memset(&buffer[length], 0, sizeof(buffer[length]));
+    buffer[length].opcode = opcode;
+    buffer[length].format = UOP_FORMAT_TARGET;
+    buffer[length].target = target;
+    buffer[length].oparg = oparg;
+    buffer[length].operand0 = operand;
 #ifdef Py_STATS
-    inst->execution_count = 0;
-    inst->fitness = tracer->translator_state.fitness;
+    buffer[length].execution_count = 0;
 #endif
-    trace->next++;
+    return length + 1;
 }
-
 
 #ifdef Py_DEBUG
-#define ADD_TO_TRACE(OPCODE, OPARG, OPERAND, TARGET) \
-    add_to_trace(tracer, (OPCODE), (OPARG), (OPERAND), (TARGET)); \
-    if (lltrace >= 2) { \
-        printf("%4d ADD_TO_TRACE: ", uop_buffer_length(trace)); \
-        _PyUOpPrint(uop_buffer_last(trace)); \
-        printf("\n"); \
-    }
+#define ADD_UOP(OPCODE, OPARG, OPERAND, TARGET) \
+    do { \
+        if (length >= buffer_size) { \
+            goto done; \
+        } \
+        length = add_uop(buffer, length, (OPCODE), (OPARG), (OPERAND), (TARGET)); \
+        if (lltrace >= 2) { \
+            printf("%4d ADD_UOP: ", length); \
+            _PyUOpPrint(&buffer[length - 1]); \
+            printf("\n"); \
+        } \
+    } while (0)
 #else
-#define ADD_TO_TRACE(OPCODE, OPARG, OPERAND, TARGET) \
-    add_to_trace(tracer, (OPCODE), (OPARG), (OPERAND), (TARGET))
+#define ADD_UOP(OPCODE, OPARG, OPERAND, TARGET) \
+    do { \
+        if (length >= buffer_size) { \
+            goto done; \
+        } \
+        length = add_uop(buffer, length, (OPCODE), (OPARG), (OPERAND), (TARGET)); \
+    } while (0)
 #endif
 
-#define INSTR_IP(INSTR, CODE) \
-    ((uint32_t)((INSTR) - ((_Py_CODEUNIT *)(CODE)->co_code_adaptive)))
-
-
-/* Branch penalty: 0 for a fully biased branch and FITNESS_BRANCH_BALANCED for
- * a balanced or fully off-trace branch. This keeps any single branch from
- * consuming more than one balanced-branch cost.
- */
-static inline int
-compute_branch_penalty(uint16_t history)
+static bool
+opcode_is_instrumented(int opcode)
 {
-    bool branch_taken = history & 1;
-    int taken_count = _Py_popcount32((uint32_t)history);
-    int on_trace_count = branch_taken ? taken_count : 16 - taken_count;
-    int off_trace = 16 - on_trace_count;
-    int penalty = off_trace * FITNESS_BRANCH_BALANCED / 8;
-    if (penalty > FITNESS_BRANCH_BALANCED) {
-        penalty = FITNESS_BRANCH_BALANCED;
-    }
-    return penalty;
+    return opcode >= MIN_INSTRUMENTED_OPCODE && opcode <= INSTRUMENTED_LINE;
 }
 
-/* Compute exit quality for the current trace position.
- * Higher values mean better places to stop the trace. */
-static inline int32_t
-compute_exit_quality(_Py_CODEUNIT *target_instr, int opcode,
-                     const _PyJitTracerState *tracer)
+static bool
+call_needs_tier_two_bridge(int opcode)
 {
-    if (target_instr == tracer->initial_state.close_loop_instr) {
-        return EXIT_QUALITY_CLOSE_LOOP;
+    if (opcode == CALL || opcode == CALL_KW) {
+        return true;
     }
-    else if (target_instr->op.code == ENTER_EXECUTOR) {
-        return EXIT_QUALITY_ENTER_EXECUTOR;
+    const struct opcode_macro_expansion *expansion = &_PyOpcode_macro_expansion[opcode];
+    for (int i = 0; i < expansion->nuops; i++) {
+        if (expansion->uops[i].uop == _PUSH_FRAME) {
+            return true;
+        }
     }
-    else if (opcode == JUMP_BACKWARD_JIT ||
-        opcode == JUMP_BACKWARD ||
-        opcode == JUMP_BACKWARD_NO_INTERRUPT) {
-        return EXIT_QUALITY_BACKWARD_EDGE;
-    }
-    else if (_PyOpcode_Caches[_PyOpcode_Deopt[opcode]] > 0) {
-        return EXIT_QUALITY_SPECIALIZABLE;
-    }
-    return EXIT_QUALITY_DEFAULT;
+    return false;
 }
 
-/* Frame penalty: (MAX_ABSTRACT_FRAME_DEPTH-1) pushes exhaust fitness. */
-static inline int32_t
-compute_frame_penalty(uint16_t fitness_initial)
+static bool
+is_implicit_python_call(int opcode)
 {
-    return (int32_t)fitness_initial / (MAX_ABSTRACT_FRAME_DEPTH - 1) + 1;
+    return opcode == BINARY_OP_SUBSCR_GETITEM ||
+           opcode == LOAD_ATTR_PROPERTY ||
+           opcode == LOAD_ATTR_GETATTRIBUTE_OVERRIDDEN;
+}
+
+static void
+decode_instruction(PyCodeObject *code, _Py_CODEUNIT *instructions, int offset,
+                   int *opcode_out, int *oparg_out, int *actual_offset_out, int *next_offset_out)
+{
+    int opcode;
+    int oparg = 0;
+    do {
+        assert(offset < Py_SIZE(code));
+        opcode = instructions[offset].op.code;
+        oparg = (oparg << 8) | instructions[offset].op.arg;
+        offset++;
+    } while (opcode == EXTENDED_ARG);
+    int next_offset = offset + _PyOpcode_Caches[_PyOpcode_Deopt[opcode]];
+    assert(next_offset <= Py_SIZE(code));
+    *opcode_out = opcode;
+    *oparg_out = oparg;
+    *actual_offset_out = offset - 1;
+    *next_offset_out = next_offset;
 }
 
 static int
-is_terminator(const _PyUOpInstruction *uop)
+find_entry_resume(PyCodeObject *code, _Py_CODEUNIT *instructions)
 {
-    int opcode = _PyUop_Uncached[uop->opcode];
-    return (
-        opcode == _EXIT_TRACE ||
-        opcode == _DEOPT ||
-        opcode == _JUMP_TO_TOP ||
-        opcode == _DYNAMIC_EXIT
-    );
+    int code_len = (int)Py_SIZE(code);
+    for (int offset = 0; offset < code_len;) {
+        int opcode;
+        int actual_offset;
+        int oparg;
+        int next_offset;
+        decode_instruction(code, instructions, offset, &opcode, &oparg, &actual_offset, &next_offset);
+        (void)actual_offset;
+        if (opcode_is_instrumented(opcode)) {
+            return -1;
+        }
+        int base_opcode = _PyOpcode_Deopt[opcode];
+        if (base_opcode == RESUME) {
+            return (oparg & RESUME_OPARG_LOCATION_MASK) == RESUME_AT_FUNC_START ? offset : -1;
+        }
+        if (base_opcode != MAKE_CELL && base_opcode != COPY_FREE_VARS) {
+            return -1;
+        }
+        offset = next_offset;
+    }
+    return -1;
 }
 
-/* Returns 1 on success (added to trace), 0 on trace end.
- */
-// gh-142543: inlining this function causes stack overflows
-Py_NO_INLINE int
-_PyJit_translate_single_bytecode_to_trace(
-    PyThreadState *tstate,
-    _PyInterpreterFrame *frame,
-    _Py_CODEUNIT *next_instr,
-    int stop_tracing_opcode)
+static int
+estimate_uop_buffer_length(PyCodeObject *code, _Py_CODEUNIT *instructions)
 {
-
-#ifdef Py_DEBUG
-    char *python_lltrace = Py_GETENV("PYTHON_LLTRACE");
-    int lltrace = 0;
-    if (python_lltrace != NULL && *python_lltrace >= '0') {
-        lltrace = *python_lltrace - '0';  // TODO: Parse an int and all that
+    int code_len = (int)Py_SIZE(code);
+    if (!_PyCode_IsJITEligible(code) || find_entry_resume(code, instructions) < 0) {
+        return 0;
     }
-#endif
-    _PyThreadStateImpl *_tstate = (_PyThreadStateImpl *)tstate;
-    _PyJitTracerState *tracer = _tstate->jit_tracer_state;
-    PyCodeObject *old_code = tracer->prev_state.instr_code;
-    bool progress_needed = (tracer->initial_state.chain_depth % MAX_CHAIN_DEPTH) == 0;
-    _PyJitUopBuffer *trace = &tracer->code_buffer;
-
-    _Py_CODEUNIT *this_instr =  tracer->prev_state.instr;
-    _Py_CODEUNIT *target_instr = this_instr;
-    uint32_t target = 0;
-
-    target = Py_IsNone((PyObject *)old_code)
-        ? (uint32_t)(target_instr - _Py_INTERPRETER_TRAMPOLINE_INSTRUCTIONS_PTR)
-        : INSTR_IP(target_instr, old_code);
-
-    // Rewind EXTENDED_ARG so that we see the whole thing.
-    // We must point to the first EXTENDED_ARG when deopting.
-    int oparg = tracer->prev_state.instr_oparg;
-    int opcode = this_instr->op.code;
-    int rewind_oparg = oparg;
-    while (rewind_oparg > 255) {
-        rewind_oparg >>= 8;
-        target--;
-    }
-
-    if (opcode == ENTER_EXECUTOR) {
-        _PyExecutorObject *executor = old_code->co_executors->executors[oparg & 255];
-        opcode = executor->vm_data.opcode;
-        oparg = (oparg & ~255) | executor->vm_data.oparg;
-    }
-
-    if (_PyOpcode_Caches[_PyOpcode_Deopt[opcode]] > 0) {
-        uint16_t backoff = (this_instr + 1)->counter.value_and_backoff;
-        // adaptive_counter_cooldown is a fresh specialization.
-        // trigger_backoff_counter is what we set during tracing.
-        // All tracing backoffs should be freshly specialized or untouched.
-        // If not, that indicates a deopt during tracing, and
-        // thus the "actual" instruction executed is not the one that is
-        // in the instruction stream, but rather the deopt.
-        // It's important we check for this, as some specializations might make
-        // no progress (they can immediately deopt after specializing).
-        // We do this to improve performance, as otherwise a compiled trace
-        // will just deopt immediately.
-        if (backoff != adaptive_counter_cooldown().value_and_backoff &&
-            backoff != trigger_backoff_counter().value_and_backoff) {
-            OPT_STAT_INC(trace_immediately_deopts);
-            opcode = _PyOpcode_Deopt[opcode];
+    int length = 1;  // _START_EXECUTOR
+    for (int start_offset = 0, next_offset = 0; start_offset < code_len; start_offset = next_offset) {
+        int opcode;
+        int actual_offset;
+        int oparg;
+        decode_instruction(code, instructions, start_offset, &opcode, &oparg, &actual_offset, &next_offset);
+        (void)actual_offset;
+        int base_opcode = _PyOpcode_Deopt[opcode];
+        // _CHECK_VALIDITY, _SET_IP, and at most one block-ending jump.
+        int growth = 3;
+        if (opcode_is_instrumented(opcode)) {
+            growth += 1;  // _DEOPT
         }
-    }
-
-    // Strange control-flow
-    bool has_dynamic_jump_taken = OPCODE_HAS_UNPREDICTABLE_JUMP(opcode) &&
-        (next_instr != this_instr + 1 + _PyOpcode_Caches[_PyOpcode_Deopt[opcode]]);
-
-    /* Special case the first instruction,
-    * so that we can guarantee forward progress */
-    if (progress_needed && uop_buffer_length(&tracer->code_buffer) < CODE_SIZE_NO_PROGRESS) {
-        if (OPCODE_HAS_EXIT(opcode) || OPCODE_HAS_DEOPT(opcode)) {
-            opcode = _PyOpcode_Deopt[opcode];
+        else if (base_opcode == RESUME) {
+            growth += 1;
         }
-        assert(!OPCODE_HAS_EXIT(opcode));
-        assert(!OPCODE_HAS_DEOPT(opcode));
-    }
-
-    bool needs_guard_ip = OPCODE_HAS_NEEDS_GUARD_IP(opcode);
-    if (has_dynamic_jump_taken && !needs_guard_ip) {
-        DPRINTF(2, "Unsupported: dynamic jump taken %s\n", _PyOpcode_OpName[opcode]);
-        goto unsupported;
-    }
-
-    int is_sys_tracing = (tstate->c_tracefunc != NULL) || (tstate->c_profilefunc != NULL);
-    if (is_sys_tracing) {
-        goto done;
-    }
-
-    if (stop_tracing_opcode == _DEOPT) {
-        // gh-143183: It's important we rewind to the last known proper target.
-        // The current target might be garbage as stop tracing usually indicates
-        // we are in something that we can't trace.
-        DPRINTF(2, "Told to stop tracing\n");
-        goto unsupported;
-    }
-    else if (stop_tracing_opcode != 0) {
-        assert(stop_tracing_opcode == _EXIT_TRACE);
-        ADD_TO_TRACE(stop_tracing_opcode, 0, 0, target);
-        goto done;
-    }
-
-    DPRINTF(2, "%p %d: %s(%d) %d\n", old_code, target, _PyOpcode_OpName[opcode], oparg, needs_guard_ip);
-
-#ifdef Py_DEBUG
-    if (oparg > 255) {
-        assert(_Py_GetBaseCodeUnit(old_code, target).op.code == EXTENDED_ARG);
-    }
-#endif
-
-    // This happens when a recursive call happens that we can't trace. Such as Python -> C -> Python calls
-    // If we haven't guarded the IP, then it's untraceable.
-    if (frame != tracer->prev_state.instr_frame && !needs_guard_ip) {
-        DPRINTF(2, "Unsupported: unguardable jump taken\n");
-        goto unsupported;
-    }
-
-    if (oparg > 0xFFFF) {
-        DPRINTF(2, "Unsupported: oparg too large\n");
-        unsupported:
+        else if ((base_opcode == CALL || base_opcode == CALL_KW) &&
+                 call_needs_tier_two_bridge(opcode))
         {
-            _PyUOpInstruction *curr = uop_buffer_last(trace);
-            while (curr->opcode != _SET_IP && uop_buffer_length(trace) > 2) {
-                trace->next--;
-                curr = uop_buffer_last(trace);
-            }
-            if (curr->opcode == _SET_IP) {
-                int32_t old_target = (int32_t)uop_get_target(curr);
-                curr->opcode = _DEOPT;
-                curr->format = UOP_FORMAT_TARGET;
-                curr->target = old_target;
-            }
-            goto done;
+            growth += 2;  // Call bridge and resume check.
         }
-    }
-
-    if (opcode == NOP) {
-        return 1;
-    }
-
-    if (opcode == JUMP_FORWARD) {
-        return 1;
-    }
-
-    if (opcode == EXTENDED_ARG) {
-        return 1;
-    }
-
-    // Stop the trace if fitness has dropped below the exit quality threshold.
-    _PyJitTracerTranslatorState *ts = &tracer->translator_state;
-    int32_t eq = compute_exit_quality(target_instr, opcode, tracer);
-    DPRINTF(3, "Fitness check: %s(%d) fitness=%d, exit_quality=%d, depth=%d\n",
-            _PyOpcode_OpName[opcode], oparg, ts->fitness, eq, ts->frame_depth);
-
-    if (ts->fitness < eq) {
-        // Heuristic exit: leave operand1=0 so the side exit increments chain_depth.
-        ADD_TO_TRACE(_EXIT_TRACE, 0, 0, target);
-        OPT_STAT_INC(fitness_terminated_traces);
-        DPRINTF(2, "Fitness terminated: %s(%d) fitness=%d < exit_quality=%d\n",
-                _PyOpcode_OpName[opcode], oparg, ts->fitness, eq);
-        goto done;
-    }
-
-    // Snapshot remaining space so the later fitness charge reflects all buffer
-    // space this bytecode consumed, including reserved tail slots.
-    int32_t remaining_before = uop_buffer_remaining_space(trace);
-
-    // One for possible _DEOPT, one because _CHECK_VALIDITY itself might _DEOPT
-    trace->end -= 2;
-
-    const _PyOpcodeRecordSlotMap *record_slot_map = &_PyOpcode_RecordSlotMaps[opcode];
-
-    assert(opcode != ENTER_EXECUTOR && opcode != EXTENDED_ARG);
-    assert(!_PyErr_Occurred(tstate));
-
-
-    if (OPCODE_HAS_EXIT(opcode)) {
-        // Make space for side exit
-        trace->end--;
-    }
-    if (OPCODE_HAS_ERROR(opcode)) {
-        // Make space for error stub
-        trace->end--;
-    }
-    if (OPCODE_HAS_DEOPT(opcode)) {
-        // Make space for side exit
-        trace->end--;
-    }
-
-    // _GUARD_IP leads to an exit.
-    trace->end -= needs_guard_ip;
-
-#if Py_DEBUG
-    const struct opcode_macro_expansion *expansion = &_PyOpcode_macro_expansion[opcode];
-    int space_needed = expansion->nuops + needs_guard_ip + 2 + (!OPCODE_HAS_NO_SAVE_IP(opcode));
-    assert(uop_buffer_remaining_space(trace) > space_needed);
-#endif
-
-    ADD_TO_TRACE(_CHECK_VALIDITY, 0, 0, target);
-
-    if (!OPCODE_HAS_NO_SAVE_IP(opcode)) {
-        ADD_TO_TRACE(_SET_IP, 0, (uintptr_t)target_instr, target);
-    }
-
-    switch (opcode) {
-        case POP_JUMP_IF_NONE:
-        case POP_JUMP_IF_NOT_NONE:
-        case POP_JUMP_IF_FALSE:
-        case POP_JUMP_IF_TRUE:
-        {
-            _Py_CODEUNIT *computed_next_instr_without_modifiers = target_instr + 1 + _PyOpcode_Caches[_PyOpcode_Deopt[opcode]];
-            _Py_CODEUNIT *computed_next_instr = computed_next_instr_without_modifiers + (computed_next_instr_without_modifiers->op.code == NOT_TAKEN);
-            _Py_CODEUNIT *computed_jump_instr = computed_next_instr_without_modifiers + oparg;
-            assert(next_instr == computed_next_instr || next_instr == computed_jump_instr);
-            int jump_happened = target_instr[1].cache & 1;
-            assert(jump_happened ? (next_instr == computed_jump_instr) : (next_instr == computed_next_instr));
-            uint32_t uopcode = BRANCH_TO_GUARD[opcode - POP_JUMP_IF_FALSE][jump_happened];
-            ADD_TO_TRACE(uopcode, 0, 0, INSTR_IP(jump_happened ? computed_next_instr : computed_jump_instr, old_code));
-            int bp = compute_branch_penalty(target_instr[1].cache);
-            tracer->translator_state.fitness -= bp;
-            DPRINTF(3, "  branch penalty: -%d (history=0x%04x, taken=%d) -> fitness=%d\n",
-                    bp, target_instr[1].cache, jump_happened,
-                    tracer->translator_state.fitness);
-
-            break;
-        }
-        case JUMP_BACKWARD_JIT:
-            // This is possible as the JIT might have re-activated after it was disabled
-        case JUMP_BACKWARD_NO_JIT:
-        case JUMP_BACKWARD:
-            ADD_TO_TRACE(_CHECK_PERIODIC, 0, 0, target);
-            break;
-        case JUMP_BACKWARD_NO_INTERRUPT:
-            break;
-
-        case RESUME:
-        case RESUME_CHECK:
-        case RESUME_CHECK_JIT:
-            /* Use a special tier 2 version of RESUME_CHECK to allow traces to
-             *  start with RESUME_CHECK */
-            ADD_TO_TRACE(_TIER2_RESUME_CHECK, 0, 0, target);
-            break;
-        default:
-        {
+        else if (OPCODE_HAS_JUMP(base_opcode)) {
             const struct opcode_macro_expansion *expansion = &_PyOpcode_macro_expansion[opcode];
-            // Reserve space for nuops (+ _SET_IP + _EXIT_TRACE)
-            int nuops = expansion->nuops;
-            if (nuops == 0) {
-                DPRINTF(2, "Unsupported opcode %s\n", _PyOpcode_OpName[opcode]);
-                goto unsupported;
-            }
-            assert(nuops > 0);
-            uint32_t orig_oparg = oparg;  // For OPARG_TOP/BOTTOM
-            uint32_t orig_target = target;
-            int record_idx = 0;
-            for (int i = 0; i < nuops; i++) {
-                oparg = orig_oparg;
-                target = orig_target;
-                uint32_t uop = expansion->uops[i].uop;
-                uint64_t operand = 0;
-                // Add one to account for the actual opcode/oparg pair:
-                int offset = expansion->uops[i].offset + 1;
-                switch (expansion->uops[i].size) {
-                    case OPARG_SIMPLE:
-                        assert(opcode != _JUMP_BACKWARD_NO_INTERRUPT && opcode != JUMP_BACKWARD);
-                        break;
-                    case OPARG_CACHE_1:
-                        operand = read_u16(&this_instr[offset].cache);
-                        break;
-                    case OPARG_CACHE_2:
-                        operand = read_u32(&this_instr[offset].cache);
-                        break;
-                    case OPARG_CACHE_4:
-                        operand = read_u64(&this_instr[offset].cache);
-                        break;
-                    case OPARG_TOP:  // First half of super-instr
-                        assert(orig_oparg <= 255);
-                        oparg = orig_oparg >> 4;
-                        break;
-                    case OPARG_BOTTOM:  // Second half of super-instr
-                        assert(orig_oparg <= 255);
-                        oparg = orig_oparg & 0xF;
-                        break;
-                    case OPARG_SAVE_RETURN_OFFSET:  // op=_SAVE_RETURN_OFFSET; oparg=return_offset
-                        oparg = offset;
-                        assert(uop == _SAVE_RETURN_OFFSET);
-                        break;
-                    case OPARG_REPLACED:
-                        uop = _PyUOp_Replacements[uop];
-                        assert(uop != 0);
-                        uint32_t next_inst = target + 1 + _PyOpcode_Caches[_PyOpcode_Deopt[opcode]];
-                        if (uop == _TIER2_RESUME_CHECK) {
-                            if (this_instr[-1].op.code == LOAD_SPECIAL) {
-                                // Don't check eval breaker immediately after LOAD_SPECIAL
-                                uop = _NOP;
-                            }
-                            else {
-                                target = next_inst;
-                            }
-                        }
-                        else {
-                            int extended_arg = orig_oparg > 255;
-                            uint32_t jump_target = next_inst + orig_oparg + extended_arg;
-                            /* Jump must be to an "END" either END_FOR or END_SEND */
-                            assert((
-                                    _Py_GetBaseCodeUnit(old_code, jump_target).op.code == END_FOR &&
-                                    _Py_GetBaseCodeUnit(old_code, jump_target+1).op.code == POP_ITER
-                                )
-                                ||
-                                _Py_GetBaseCodeUnit(old_code, jump_target).op.code == END_SEND
-                            );
-                            if (is_for_iter_test[uop]) {
-                                target = jump_target + 1;
-                            }
-                        }
-                        break;
-                    case OPERAND1_1:
-                        assert(uop_buffer_last(trace)->opcode == uop);
-                        operand = read_u16(&this_instr[offset].cache);
-                        uop_buffer_last(trace)->operand1 = operand;
-                        continue;
-                    case OPERAND1_2:
-                        assert(uop_buffer_last(trace)->opcode == uop);
-                        operand = read_u32(&this_instr[offset].cache);
-                        uop_buffer_last(trace)->operand1 = operand;
-                        continue;
-                    case OPERAND1_4:
-                        assert(uop_buffer_last(trace)->opcode == uop);
-                        operand = read_u64(&this_instr[offset].cache);
-                        uop_buffer_last(trace)->operand1 = operand;
-                        continue;
-                    default:
-                        fprintf(stderr,
-                                "opcode=%d, oparg=%d; nuops=%d, i=%d; size=%d, offset=%d\n",
-                                opcode, oparg, nuops, i,
-                                expansion->uops[i].size,
-                                expansion->uops[i].offset);
-                        Py_FatalError("garbled expansion");
-                }
-                if (uop == _BINARY_OP_INPLACE_ADD_UNICODE) {
-                    assert(i + 1 == nuops);
-                    _Py_CODEUNIT *next = target_instr + 1 + _PyOpcode_Caches[_PyOpcode_Deopt[opcode]];
-                    assert(next->op.code == STORE_FAST);
-                    operand = next->op.arg;
-                }
-                else if (uop == _PUSH_FRAME) {
-                    _PyJitTracerTranslatorState *ts_depth = &tracer->translator_state;
-                    ts_depth->frame_depth++;
-                    assert(ts_depth->frame_depth < MAX_ABSTRACT_FRAME_DEPTH);
-                    int32_t frame_penalty = compute_frame_penalty(tstate->interp->opt_config.fitness_initial);
-                    ts_depth->fitness -= frame_penalty;
-                    DPRINTF(3, "  _PUSH_FRAME: depth=%d, penalty=-%d -> fitness=%d\n",
-                            ts_depth->frame_depth, frame_penalty,
-                            ts_depth->fitness);
-                }
-                else if (uop == _RETURN_VALUE || uop == _RETURN_GENERATOR || uop == _YIELD_VALUE) {
-                    _PyJitTracerTranslatorState *ts_depth = &tracer->translator_state;
-                    int32_t frame_penalty = compute_frame_penalty(tstate->interp->opt_config.fitness_initial);
-                    if (ts_depth->frame_depth <= 0) {
-                        // Returning past the traced root is normal for guarded
-                        // caller continuation. Charge a small penalty so these
-                        // paths still terminate.
-                        int32_t underflow_penalty = frame_penalty / 4;
-                        ts_depth->fitness -= underflow_penalty;
-                        DPRINTF(3, "  %s: underflow penalty=-%d -> fitness=%d\n",
-                                _PyOpcode_uop_name[uop], underflow_penalty,
-                                ts_depth->fitness);
-                    }
-                    else {
-                        // Symmetric with push: net-zero frame impact.
-                        ts_depth->fitness += frame_penalty;
-                        ts_depth->frame_depth--;
-                        DPRINTF(3, "  %s: return reward=+%d, depth=%d -> fitness=%d\n",
-                                _PyOpcode_uop_name[uop], frame_penalty,
-                                ts_depth->frame_depth,
-                                ts_depth->fitness);
-                    }
-                }
-                else if (_PyUop_Flags[uop] & HAS_RECORDS_VALUE_FLAG) {
-                    assert(record_idx < record_slot_map->count);
-                    uint8_t record_slot = record_slot_map->slots[record_idx];
-                    assert(record_slot < tracer->prev_state.recorded_count);
-                    PyObject *recorded_value = tracer->prev_state.recorded_values[record_slot];
-                    tracer->prev_state.recorded_values[record_slot] = NULL;
-                    if ((record_slot_map->transform_mask & (1u << record_idx)) &&
-                        recorded_value != NULL) {
-                        recorded_value = _PyOpcode_RecordTransformValue(uop, recorded_value);
-                    }
-                    record_idx++;
-                    operand = (uintptr_t)recorded_value;
-                }
-                // All other instructions
-                ADD_TO_TRACE(uop, oparg, operand, target);
-            }
-            break;
-        }  // End default
-
-    }  // End switch (opcode)
-
-    if (needs_guard_ip) {
-        int last_opcode = uop_buffer_last(trace)->opcode;
-        uint16_t guard_ip = guard_ip_uop[last_opcode];
-        if (guard_ip == 0) {
-            DPRINTF(1, "Unknown uop needing guard ip %s\n", _PyOpcode_uop_name[last_opcode]);
-            Py_UNREACHABLE();
-        }
-        PyObject *code = PyStackRef_AsPyObjectBorrow(frame->f_executable);
-        Py_INCREF(code);
-        ADD_TO_TRACE(_RECORD_CODE, 0, (uintptr_t)code, 0);
-        ADD_TO_TRACE(guard_ip, 0, (uintptr_t)next_instr, 0);
-        if (PyCode_Check(code)) {
-            /* Record stack depth, in operand1 */
-            int stack_depth = (int)(frame->stackpointer - _PyFrame_Stackbase(frame));
-            uop_buffer_last(trace)->operand1 = stack_depth;
-            ADD_TO_TRACE(guard_code_version_uop[last_opcode], 0, ((PyCodeObject *)code)->co_version, 0);
-        }
-    }
-    // Loop back to the start
-    int is_first_instr = tracer->initial_state.close_loop_instr == next_instr ||
-        tracer->initial_state.start_instr == next_instr;
-    if (is_first_instr && uop_buffer_length(trace) > CODE_SIZE_NO_PROGRESS) {
-        if (needs_guard_ip) {
-            ADD_TO_TRACE(_SET_IP, 0, (uintptr_t)next_instr, 0);
-        }
-        ADD_TO_TRACE(_JUMP_TO_TOP, 0, 0, 0);
-        goto done;
-    }
-    // Charge fitness by trace-buffer capacity consumed for this bytecode,
-    // including both emitted uops and tail reservations.
-    {
-        int32_t slots_used = remaining_before - uop_buffer_remaining_space(trace);
-        tracer->translator_state.fitness -= slots_used;
-        DPRINTF(3, "  per-insn cost: -%d -> fitness=%d\n", slots_used,
-                tracer->translator_state.fitness);
-    }
-    DPRINTF(2, "Trace continuing (fitness=%d)\n", tracer->translator_state.fitness);
-    return 1;
-done:
-    DPRINTF(2, "Trace done\n");
-    if (!is_terminator(uop_buffer_last(trace))) {
-        ADD_TO_TRACE(_EXIT_TRACE, 0, 0, target);
-    }
-    return 0;
-}
-
-// Returns 0 for do not enter tracing, 1 on enter tracing.
-// gh-142543: inlining this function causes stack overflows
-Py_NO_INLINE int
-_PyJit_TryInitializeTracing(
-    PyThreadState *tstate, _PyInterpreterFrame *frame, _Py_CODEUNIT *curr_instr,
-    _Py_CODEUNIT *start_instr, _Py_CODEUNIT *close_loop_instr, _PyStackRef *stack_pointer, int chain_depth,
-    _PyExitData *exit, int oparg, _PyExecutorObject *current_executor)
-{
-    _PyThreadStateImpl *_tstate = (_PyThreadStateImpl *)tstate;
-    if (_tstate->jit_tracer_state == NULL) {
-        _tstate->jit_tracer_state = (_PyJitTracerState *)_PyObject_VirtualAlloc(sizeof(_PyJitTracerState));
-        if (_tstate->jit_tracer_state == NULL) {
-            // Don't error, just go to next instruction.
-            return 0;
-        }
-        _tstate->jit_tracer_state->is_tracing = false;
-    }
-    _PyJitTracerState *tracer = _tstate->jit_tracer_state;
-    // A recursive trace.
-    if (tracer->is_tracing) {
-        return 0;
-    }
-    if (oparg > 0xFFFF) {
-        return 0;
-    }
-    PyObject *func = PyStackRef_AsPyObjectBorrow(frame->f_funcobj);
-    if (func == NULL || !PyFunction_Check(func)) {
-        return 0;
-    }
-    PyCodeObject *code = _PyFrame_GetCode(frame);
-#ifdef Py_DEBUG
-    char *python_lltrace = Py_GETENV("PYTHON_LLTRACE");
-    int lltrace = 0;
-    if (python_lltrace != NULL && *python_lltrace >= '0') {
-        lltrace = *python_lltrace - '0';  // TODO: Parse an int and all that
-    }
-    DPRINTF(2,
-        "Tracing %s (%s:%d) at byte offset %d at chain depth %d\n",
-        PyUnicode_AsUTF8(code->co_qualname),
-        PyUnicode_AsUTF8(code->co_filename),
-        code->co_firstlineno,
-        2 * INSTR_IP(close_loop_instr, code),
-        chain_depth);
-#endif
-    /* Set up tracing buffer*/
-    _PyJitUopBuffer *trace = &tracer->code_buffer;
-    uop_buffer_init(trace, &tracer->uop_array[0], UOP_MAX_TRACE_LENGTH);
-    _PyJitTracerTranslatorState *ts = &tracer->translator_state;
-    ts->fitness = tstate->interp->opt_config.fitness_initial;
-    ts->frame_depth = 0;
-    ADD_TO_TRACE(_START_EXECUTOR, 0, (uintptr_t)start_instr, INSTR_IP(start_instr, code));
-    ADD_TO_TRACE(_MAKE_WARM, 0, 0, 0);
-
-    tracer->initial_state.start_instr = start_instr;
-    tracer->initial_state.close_loop_instr = close_loop_instr;
-    tracer->initial_state.code = (PyCodeObject *)Py_NewRef(code);
-    tracer->initial_state.func = (PyFunctionObject *)Py_NewRef(func);
-    tracer->initial_state.executor = (_PyExecutorObject *)Py_XNewRef(current_executor);
-    tracer->initial_state.exit = exit;
-    tracer->initial_state.stack_depth = (int)(stack_pointer - _PyFrame_Stackbase(frame));
-    tracer->initial_state.chain_depth = chain_depth;
-    tracer->prev_state.instr_code = (PyCodeObject *)Py_NewRef(_PyFrame_GetCode(frame));
-    tracer->prev_state.instr = curr_instr;
-    tracer->prev_state.instr_frame = frame;
-    tracer->prev_state.instr_oparg = oparg;
-    tracer->prev_state.instr_stacklevel = tracer->initial_state.stack_depth;
-    tracer->prev_state.recorded_count = 0;
-    for (int i = 0; i < MAX_RECORDED_VALUES; i++) {
-        tracer->prev_state.recorded_values[i] = NULL;
-    }
-    const _PyOpcodeRecordEntry *record_entry = &_PyOpcode_RecordEntries[curr_instr->op.code];
-    for (int i = 0; i < record_entry->count; i++) {
-        _Py_RecordFuncPtr record_func = _PyOpcode_RecordFunctions[record_entry->indices[i]];
-        record_func(frame, stack_pointer, oparg, &tracer->prev_state.recorded_values[i]);
-    }
-    tracer->prev_state.recorded_count = record_entry->count;
-    assert(curr_instr->op.code == JUMP_BACKWARD_JIT || curr_instr->op.code == RESUME_CHECK_JIT || (exit != NULL));
-    tracer->initial_state.jump_backward_instr = curr_instr;
-
-    DPRINTF(3, "Fitness init: chain_depth=%d, fitness=%d\n",
-            chain_depth, ts->fitness);
-
-    tracer->is_tracing = true;
-    return 1;
-}
-
-Py_NO_INLINE void
-_PyJit_FinalizeTracing(PyThreadState *tstate, int err)
-{
-    _PyThreadStateImpl *_tstate = (_PyThreadStateImpl *)tstate;
-    _PyJitTracerState *tracer = _tstate->jit_tracer_state;
-    // Deal with backoffs
-    assert(tracer != NULL);
-    _PyExitData *exit = tracer->initial_state.exit;
-    if (exit == NULL) {
-        // We hold a strong reference to the code object, so the instruction won't be freed.
-        if (err <= 0) {
-            _Py_BackoffCounter counter = tracer->initial_state.jump_backward_instr[1].counter;
-            tracer->initial_state.jump_backward_instr[1].counter = restart_backoff_counter(counter);
+            growth += Py_MAX(expansion->nuops, 1);
         }
         else {
-            if (tracer->initial_state.jump_backward_instr[0].op.code == JUMP_BACKWARD_JIT) {
-                tracer->initial_state.jump_backward_instr[1].counter = initial_jump_backoff_counter(&tstate->interp->opt_config);
+            const struct opcode_macro_expansion *expansion = &_PyOpcode_macro_expansion[opcode];
+            if (expansion->nuops <= 0) {
+                growth += 1;  // _DEOPT
             }
             else {
-                tracer->initial_state.jump_backward_instr[1].counter = initial_resume_backoff_counter(&tstate->interp->opt_config);
+                growth += expansion->nuops;
+            }
+        }
+        if (length > INT_MAX - growth) {
+            PyErr_NoMemory();
+            return -1;
+        }
+        length += growth + IS_RETURN_OPCODE(base_opcode);
+    }
+    if (length > UINT16_MAX / 3) {
+        return 0;
+    }
+    return length * 3;
+}
+
+static inline void
+mark_block(uint8_t *block_starts, int code_len, int offset)
+{
+    if (offset >= 0 && offset < code_len) {
+        block_starts[offset] = 1;
+    }
+}
+
+static bool
+is_for_iter_test(int uop)
+{
+    return uop == _FOR_ITER_TIER_TWO ||
+           uop == _FOR_ITER_VIRTUAL_TIER_TWO ||
+           uop == _ITER_NEXT_INLINE ||
+           uop == _GUARD_NOT_EXHAUSTED_LIST ||
+           uop == _GUARD_NOT_EXHAUSTED_TUPLE ||
+           uop == _GUARD_NOT_EXHAUSTED_RANGE;
+}
+
+static void
+find_block_starts(PyCodeObject *code, _Py_CODEUNIT *instructions, uint8_t *block_starts)
+{
+    int code_len = (int)Py_SIZE(code);
+    memset(block_starts, 0, (size_t)code_len);
+    mark_block(block_starts, code_len, 0);
+    for (int start_offset = 0, next_offset = 0; start_offset < code_len; start_offset = next_offset) {
+        int opcode;
+        int actual_offset;
+        int oparg;
+        decode_instruction(code, instructions, start_offset, &opcode, &oparg, &actual_offset, &next_offset);
+        (void)actual_offset;
+        if (opcode_is_instrumented(opcode)) {
+            continue;
+        }
+        int base_opcode = _PyOpcode_Deopt[opcode];
+        if (IS_CONDITIONAL_JUMP_OPCODE(base_opcode)) {
+            mark_block(block_starts, code_len, next_offset);
+            mark_block(block_starts, code_len, next_offset + oparg);
+        }
+        else if (base_opcode == JUMP_FORWARD) {
+            mark_block(block_starts, code_len, next_offset);
+            mark_block(block_starts, code_len, next_offset + oparg);
+        }
+        else if (base_opcode == JUMP_BACKWARD ||
+                 base_opcode == JUMP_BACKWARD_NO_INTERRUPT)
+        {
+            mark_block(block_starts, code_len, next_offset);
+            mark_block(block_starts, code_len, next_offset - oparg);
+        }
+        else if (base_opcode == FOR_ITER) {
+            mark_block(block_starts, code_len, next_offset);
+            // FOR_ITER's target is END_FOR; tier 2 jumps to POP_ITER.
+            mark_block(block_starts, code_len, next_offset + oparg + 1);
+        }
+        else if (base_opcode == CALL || base_opcode == CALL_KW ||
+                 is_implicit_python_call(opcode) ||
+                 base_opcode == CALL_FUNCTION_EX ||
+                 IS_SCOPE_EXIT_OPCODE(base_opcode))
+        {
+            mark_block(block_starts, code_len, next_offset);
+        }
+    }
+}
+
+enum {
+    BLOCK_UNSEEN = -1,
+    BLOCK_QUEUED = -2,
+};
+
+static bool
+enqueue_block(int offset, int code_len, const uint8_t *block_starts, int *block_uop_index, int *queue, int *queue_tail)
+{
+    if (offset < 0 || offset >= code_len || !block_starts[offset]) {
+        return false;
+    }
+    if (block_uop_index[offset] == BLOCK_UNSEEN) {
+        assert(*queue_tail < code_len);
+        block_uop_index[offset] = BLOCK_QUEUED;
+        queue[(*queue_tail)++] = offset;
+    }
+    return true;
+}
+
+#define ADD_CFG_JUMP(OPCODE, OPARG, OPERAND, TARGET, ERROR_TARGET) \
+    do { \
+        ADD_UOP((OPCODE), (OPARG), (OPERAND), (TARGET)); \
+        assert((TARGET) >= 0 && (TARGET) <= UINT16_MAX); \
+        assert((ERROR_TARGET) >= 0 && (ERROR_TARGET) <= UINT16_MAX); \
+        buffer[length - 1].format = UOP_FORMAT_JUMP; \
+        buffer[length - 1].jump_target = (uint16_t)(TARGET); \
+        buffer[length - 1].error_target = (uint16_t)(ERROR_TARGET); \
+    } while (0)
+
+// Translate reachable bytecode blocks into one flat uop CFG.
+static int
+translate_bytecode_to_uops(PyCodeObject *code, _Py_CODEUNIT *instructions, _PyUOpInstruction *buffer, int buffer_size, _PyBloomFilter *dependencies)
+{
+    int resume_offset = find_entry_resume(code, instructions);
+    assert(resume_offset >= 0);
+    int length = 0;
+    int result = 0;
+
+#ifdef Py_DEBUG
+    char *python_lltrace = Py_GETENV("PYTHON_LLTRACE");
+    int lltrace = 0;
+    if (python_lltrace != NULL && *python_lltrace >= '0') {
+        lltrace = *python_lltrace - '0';
+    }
+#endif
+
+    int code_len = (int)Py_SIZE(code);
+    uint8_t *block_starts = PyMem_Malloc((size_t)code_len);
+    int *block_uop_index = PyMem_Malloc((size_t)code_len * sizeof(*block_uop_index));
+    int *queue = PyMem_Malloc((size_t)code_len * sizeof(*queue));
+    if (block_starts == NULL || block_uop_index == NULL || queue == NULL) {
+        PyErr_NoMemory();
+        result = -1;
+        goto done;
+    }
+    find_block_starts(code, instructions, block_starts);
+    for (int i = 0; i < code_len; i++) {
+        block_uop_index[i] = BLOCK_UNSEEN;
+    }
+    int queue_head = 0;
+    int queue_tail = 0;
+    if (!enqueue_block(0, code_len, block_starts, block_uop_index, queue, &queue_tail)) {
+        Py_UNREACHABLE();
+    }
+    _Py_BloomFilter_Add(dependencies, code);
+    DPRINTF(2, "Optimizing %s (%s:%d) as a method\n", PyUnicode_AsUTF8(code->co_qualname), PyUnicode_AsUTF8(code->co_filename), code->co_firstlineno);
+
+    ADD_UOP(_START_EXECUTOR, 0, 0, 0);
+    while (queue_head < queue_tail) {
+        int block_offset = queue[queue_head++];
+        assert(block_uop_index[block_offset] == BLOCK_QUEUED);
+        block_uop_index[block_offset] = length;
+        for (int start_offset = block_offset, next_offset = block_offset;;
+             start_offset = next_offset)
+        {
+            int opcode;
+            int actual_offset;
+            int oparg;
+            decode_instruction(code, instructions, start_offset, &opcode, &oparg, &actual_offset, &next_offset);
+
+            ADD_UOP(_CHECK_VALIDITY, 0, 0, start_offset);
+            ADD_UOP(_SET_IP, 0, start_offset, start_offset);
+            DPRINTF(3, "%d: %s(%d)\n", start_offset, _PyOpcode_OpName[opcode], oparg);
+
+            if (opcode_is_instrumented(opcode)) {
+                OPT_UNSUPPORTED_OPCODE(opcode);
+                ADD_UOP(_DEOPT, 0, 0, start_offset);
+                break;
+            }
+            int base_opcode = _PyOpcode_Deopt[opcode];
+            if (base_opcode == RESUME) {
+                if (start_offset != resume_offset ||
+                    (oparg & RESUME_OPARG_LOCATION_MASK) != RESUME_AT_FUNC_START)
+                {
+                    ADD_UOP(_DEOPT, 0, 0, start_offset);
+                    break;
+                }
+                ADD_UOP(_TIER2_RESUME_CHECK, 0, 0, start_offset);
+            }
+            else if (IS_CONDITIONAL_JUMP_OPCODE(base_opcode)) {
+                int guard;
+                switch (base_opcode) {
+                    case POP_JUMP_IF_FALSE:
+                        guard = _GUARD_IS_TRUE_POP;
+                        break;
+                    case POP_JUMP_IF_TRUE:
+                        guard = _GUARD_IS_FALSE_POP;
+                        break;
+                    case POP_JUMP_IF_NONE:
+                        guard = _GUARD_IS_NOT_NONE_POP;
+                        break;
+                    case POP_JUMP_IF_NOT_NONE:
+                        guard = _GUARD_IS_NONE_POP;
+                        break;
+                    default:
+                        Py_UNREACHABLE();
+                }
+                int target = next_offset + oparg;
+                ADD_CFG_JUMP(guard, 0, 0, target, start_offset);
+                ADD_CFG_JUMP(_JUMP, 0, 0, next_offset, start_offset);
+                if (!enqueue_block(target, code_len, block_starts, block_uop_index, queue, &queue_tail) ||
+                    !enqueue_block(next_offset, code_len, block_starts, block_uop_index, queue, &queue_tail))
+                {
+                    goto done;
+                }
+                break;
+            }
+            else if (base_opcode == JUMP_FORWARD ||
+                     base_opcode == JUMP_BACKWARD ||
+                     base_opcode == JUMP_BACKWARD_NO_INTERRUPT)
+            {
+                if (base_opcode == JUMP_BACKWARD) {
+                    ADD_UOP(_CHECK_PERIODIC, 0, 0, start_offset);
+                }
+                int target = base_opcode == JUMP_FORWARD ? next_offset + oparg : next_offset - oparg;
+                ADD_CFG_JUMP(_JUMP, 0, 0, target, start_offset);
+                if (!enqueue_block(target, code_len, block_starts, block_uop_index, queue, &queue_tail)) {
+                    goto done;
+                }
+                break;
+            }
+            else if (opcode == CALL_ALLOC_AND_ENTER_INIT) {
+                _PyCallCache *cache = (_PyCallCache *)&instructions[actual_offset + 1];
+                uint32_t type_version = read_u32(cache->func_version);
+                ADD_UOP(_CALL_INIT_TIER_TWO, oparg, 0, start_offset);
+                buffer[length - 1].operand0 = (uint64_t)type_version << 32;
+                ADD_UOP(_TIER2_RESUME_CHECK, 0, 0, next_offset);
+                ADD_CFG_JUMP(_JUMP, 0, 0, next_offset, start_offset);
+                if (!enqueue_block(next_offset, code_len, block_starts, block_uop_index, queue, &queue_tail)) {
+                    goto done;
+                }
+                break;
+            }
+            else if ((base_opcode == CALL || base_opcode == CALL_KW) &&
+                     call_needs_tier_two_bridge(opcode))
+            {
+                int call_uop = base_opcode == CALL ? _CALL_TIER_TWO : _CALL_KW_TIER_TWO;
+                ADD_UOP(call_uop, oparg, 0, start_offset);
+                uint32_t func_version = 0;
+                if (opcode == CALL_PY_EXACT_ARGS ||
+                    opcode == CALL_PY_GENERAL || opcode == CALL_KW_PY)
+                {
+                    _PyCallCache *cache = (_PyCallCache *)&instructions[actual_offset + 1];
+                    func_version = read_u32(cache->func_version);
+                }
+                buffer[length - 1].operand0 = (uint64_t)(next_offset - start_offset) |
+                                              ((uint64_t)func_version << 32);
+                ADD_UOP(_TIER2_RESUME_CHECK, 0, 0, next_offset);
+                if (next_offset >= code_len) {
+                    goto done;
+                }
+                ADD_CFG_JUMP(_JUMP, 0, 0, next_offset, start_offset);
+                if (!enqueue_block(next_offset, code_len, block_starts, block_uop_index, queue, &queue_tail)) {
+                    goto done;
+                }
+                break;
+            }
+            else if (opcode == BINARY_OP_SUBSCR_GETITEM) {
+                _PyBinaryOpCache *cache = (_PyBinaryOpCache *)&instructions[actual_offset + 1];
+                uint32_t func_version = read_u32(cache->external_cache);
+                ADD_UOP(_BINARY_OP_SUBSCR_TIER_TWO, oparg, 0, start_offset);
+                buffer[length - 1].operand0 = (uint64_t)func_version << 32;
+                ADD_UOP(_TIER2_RESUME_CHECK, 0, 0, next_offset);
+                ADD_CFG_JUMP(_JUMP, 0, 0, next_offset, start_offset);
+                if (!enqueue_block(next_offset, code_len, block_starts, block_uop_index, queue, &queue_tail)) {
+                    goto done;
+                }
+                break;
+            }
+            else if (opcode == LOAD_ATTR_PROPERTY ||
+                     opcode == LOAD_ATTR_GETATTRIBUTE_OVERRIDDEN)
+            {
+                _PyLoadMethodCache *cache = (_PyLoadMethodCache *)&instructions[actual_offset + 1];
+                uint32_t type_version = read_u32(cache->type_version);
+                uint32_t func_version = read_u32(cache->keys_version);
+#ifdef Py_GIL_DISABLED
+                PyObject *func = NULL;
+#else
+                PyObject *func = (PyObject *)(uintptr_t)read_u64(cache->descr);
+#endif
+                ADD_UOP(_GUARD_TYPE_VERSION, oparg, type_version, start_offset);
+                int load_uop = opcode == LOAD_ATTR_PROPERTY ? _LOAD_ATTR_PROPERTY_TIER_TWO : _LOAD_ATTR_GETATTRIBUTE_OVERRIDDEN_TIER_TWO;
+                ADD_UOP(load_uop, oparg, 0, start_offset);
+                buffer[length - 1].operand0 = (uint64_t)(uint32_t)(next_offset - start_offset) |
+                                              ((uint64_t)func_version << 32);
+                buffer[length - 1].operand1 = (uintptr_t)func;
+                ADD_UOP(_TIER2_RESUME_CHECK, 0, 0, next_offset);
+                ADD_CFG_JUMP(_JUMP, 0, 0, next_offset, start_offset);
+                if (!enqueue_block(next_offset, code_len, block_starts, block_uop_index, queue, &queue_tail)) {
+                    goto done;
+                }
+                break;
+            }
+            else if (base_opcode == CALL_FUNCTION_EX) {
+                ADD_UOP(_DEOPT, 0, 0, start_offset);
+                break;
+            }
+            else {
+                const struct opcode_macro_expansion *expansion = &_PyOpcode_macro_expansion[opcode];
+                bool unsupported = expansion->nuops <= 0;
+                for (int i = 0; !unsupported && i < expansion->nuops; i++) {
+                    int uop = expansion->uops[i].uop;
+                    if (expansion->uops[i].size == OPARG_REPLACED) {
+                        uop = _PyUOp_Replacements[uop];
+                    }
+                    unsupported = uop == 0 || uop == _PUSH_FRAME ||
+                        uop == _RETURN_GENERATOR || uop == _YIELD_VALUE ||
+                        uop == _FOR_ITER_GEN_FRAME;
+                }
+                if (unsupported) {
+                    OPT_UNSUPPORTED_OPCODE(opcode);
+                    ADD_UOP(_DEOPT, 0, 0, start_offset);
+                    break;
+                }
+                int orig_oparg = oparg;
+                for (int i = 0; i < expansion->nuops; i++) {
+                    int original_uop = expansion->uops[i].uop;
+                    int uop = original_uop;
+                    uint64_t operand = 0;
+                    int uoparg = orig_oparg;
+                    int target = original_uop == _CHECK_PERIODIC_AT_END ? next_offset : start_offset;
+                    int offset = expansion->uops[i].offset + 1;
+                    switch (expansion->uops[i].size) {
+                        case OPARG_SIMPLE:
+                            break;
+                        case OPARG_CACHE_1:
+                            operand = read_u16(&instructions[actual_offset + offset].cache);
+                            break;
+                        case OPARG_CACHE_2:
+                            operand = read_u32(&instructions[actual_offset + offset].cache);
+                            break;
+                        case OPARG_CACHE_4:
+                            operand = read_u64(&instructions[actual_offset + offset].cache);
+                            break;
+                        case OPARG_TOP:
+                            uoparg = orig_oparg >> 4;
+                            break;
+                        case OPARG_BOTTOM:
+                            uoparg = orig_oparg & 0xF;
+                            break;
+                        case OPARG_SAVE_RETURN_OFFSET:
+                            uoparg = offset;
+                            break;
+                        case OPARG_REPLACED:
+                            uop = _PyUOp_Replacements[uop];
+                            assert(uop != 0);
+                            if (uop == _TIER2_RESUME_CHECK) {
+                                assert(actual_offset > 0);
+                                if (instructions[actual_offset - 1].op.code == LOAD_SPECIAL) {
+                                    uop = _NOP;
+                                }
+                            }
+                            break;
+                        case OPERAND1_1:
+                            assert(length > 0 && buffer[length - 1].opcode == uop);
+                            buffer[length - 1].operand1 = read_u16(&instructions[actual_offset + offset].cache);
+                            continue;
+                        case OPERAND1_2:
+                            assert(length > 0 && buffer[length - 1].opcode == uop);
+                            buffer[length - 1].operand1 = read_u32(&instructions[actual_offset + offset].cache);
+                            continue;
+                        case OPERAND1_4:
+                            assert(length > 0 && buffer[length - 1].opcode == uop);
+                            buffer[length - 1].operand1 = read_u64(&instructions[actual_offset + offset].cache);
+                            continue;
+                        default:
+                            Py_FatalError("garbled expansion");
+                    }
+
+                    if (uop == _NOP) {
+                        continue;
+                    }
+                    if (uop == _BINARY_OP_INPLACE_ADD_UNICODE) {
+                        assert(i + 1 == expansion->nuops);
+                        _Py_CODEUNIT *next = &instructions[next_offset];
+                        assert(next->op.code == STORE_FAST);
+                        operand = next->op.arg;
+                    }
+                    if (is_for_iter_test(uop)) {
+                        target = next_offset + orig_oparg + 1;
+                        ADD_CFG_JUMP(uop, uoparg, operand, target, start_offset);
+                    }
+                    else {
+                        ADD_UOP(uop, uoparg, operand, target);
+                    }
+                }
+                if (base_opcode == FOR_ITER) {
+                    int target = next_offset + oparg + 1;
+                    ADD_CFG_JUMP(_JUMP, 0, 0, next_offset, start_offset);
+                    if (!enqueue_block(next_offset, code_len, block_starts, block_uop_index, queue, &queue_tail) ||
+                        !enqueue_block(target, code_len, block_starts, block_uop_index, queue, &queue_tail))
+                    {
+                        goto done;
+                    }
+                    break;
+                }
+                if (IS_RETURN_OPCODE(base_opcode)) {
+                    ADD_UOP(_DYNAMIC_EXIT, 0, 0, start_offset);
+                    break;
+                }
+            }
+
+            if (next_offset >= code_len) {
+                goto done;
+            }
+            if (block_starts[next_offset]) {
+                ADD_CFG_JUMP(_JUMP, 0, 0, next_offset, start_offset);
+                if (!enqueue_block(next_offset, code_len, block_starts, block_uop_index, queue, &queue_tail)) {
+                    goto done;
+                }
+                break;
             }
         }
     }
-    else if (tracer->initial_state.executor->vm_data.valid) {
-        // Likewise, we hold a strong reference to the executor containing this exit, so the exit is guaranteed
-        // to be valid to access.
-        if (err <= 0) {
-            exit->temperature = restart_backoff_counter(exit->temperature);
-        }
-        else {
-            exit->temperature = initial_temperature_backoff_counter(&tstate->interp->opt_config);
-        }
+
+    if (length > UINT16_MAX) {
+        goto done;
     }
-    // Clear all recorded values
-    _PyJitUopBuffer *buffer = &tracer->code_buffer;
-    for (_PyUOpInstruction *inst = buffer->start; inst < buffer->next; inst++) {
-        if (_PyUop_Flags[inst->opcode] & HAS_RECORDS_VALUE_FLAG) {
-            Py_XDECREF((PyObject *)(uintptr_t)inst->operand0);
+    for (int i = 0; i < length; i++) {
+        if (buffer[i].format != UOP_FORMAT_JUMP) {
+            continue;
         }
+        int target_offset = buffer[i].jump_target;
+        if (target_offset < 0 || target_offset >= code_len ||
+            block_uop_index[target_offset] < 0 ||
+            block_uop_index[target_offset] > UINT16_MAX) {
+            goto done;
+        }
+        buffer[i].jump_target = (uint16_t)block_uop_index[target_offset];
     }
-    Py_CLEAR(tracer->initial_state.code);
-    Py_CLEAR(tracer->initial_state.func);
-    Py_CLEAR(tracer->initial_state.executor);
-    Py_CLEAR(tracer->prev_state.instr_code);
-    for (int i = 0; i < MAX_RECORDED_VALUES; i++) {
-        Py_CLEAR(tracer->prev_state.recorded_values[i]);
-    }
-    tracer->prev_state.recorded_count = 0;
-    uop_buffer_init(buffer, &tracer->uop_array[0], UOP_MAX_TRACE_LENGTH);
-    tracer->is_tracing = false;
+    result = length;
+done:
+    PyMem_Free(block_starts);
+    PyMem_Free(block_uop_index);
+    PyMem_Free(queue);
+    OPT_HIST(length, trace_length_hist);
+    return result;
 }
 
-bool
-_PyJit_EnterExecutorShouldStopTracing(int og_opcode)
-{
-    // Continue tracing (skip over the executor). If it's a RESUME
-    // trace to form longer, more optimizeable traces.
-    // We want to trace over RESUME traces. Otherwise, functions with lots of RESUME
-    // end up with many fragmented traces which perform badly.
-    // See for example, the richards benchmark in pyperformance.
-    // For consideration: We may want to consider tracing over side traces
-    // inserted into bytecode as well in the future.
-    return og_opcode == RESUME_CHECK_JIT;
-}
-
-void
-_PyJit_TracerFree(_PyThreadStateImpl *_tstate)
-{
-    if (_tstate->jit_tracer_state != NULL) {
-        _PyObject_VirtualFree(_tstate->jit_tracer_state, sizeof(_PyJitTracerState));
-        _tstate->jit_tracer_state = NULL;
-    }
-}
-
-#undef RESERVE
-#undef INSTR_IP
-#undef ADD_TO_TRACE
+#undef ADD_CFG_JUMP
+#undef ADD_UOP
 #undef DPRINTF
+
+#ifndef Py_GIL_DISABLED
+
+#define MAX_INLINE_CODE_SIZE 512
+#define MAX_INLINE_BUDGET 4096
+#define MIN_INLINE_BUFFER_SIZE 4096
+
+typedef struct {
+    _PyUOpInstruction *instruction;
+    int target;
+} UOpInlineEdge;
+
+typedef enum {
+    INLINE_NONE,
+    INLINE_CALL,
+    INLINE_INIT,
+    INLINE_PROPERTY,
+    INLINE_GETATTRIBUTE,
+    INLINE_SUBSCRIPT,
+} InlineKind;
+
+static InlineKind
+inline_kind(int opcode)
+{
+    switch (opcode) {
+        case _CALL_TIER_TWO:
+        case _CALL_KW_TIER_TWO:
+            return INLINE_CALL;
+        case _CALL_INIT_TIER_TWO:
+            return INLINE_INIT;
+        case _LOAD_ATTR_PROPERTY_TIER_TWO:
+            return INLINE_PROPERTY;
+        case _LOAD_ATTR_GETATTRIBUTE_OVERRIDDEN_TIER_TWO:
+            return INLINE_GETATTRIBUTE;
+        case _BINARY_OP_SUBSCR_TIER_TWO:
+            return INLINE_SUBSCRIPT;
+        default:
+            return INLINE_NONE;
+    }
+}
+
+// Number of uops emitted around the callee body. The callee's _START_EXECUTOR
+// is not copied.
+static int
+inline_overhead(InlineKind kind)
+{
+    switch (kind) {
+        case INLINE_CALL:
+            return 8;
+        case INLINE_INIT:
+            return 11;
+        case INLINE_PROPERTY:
+        case INLINE_GETATTRIBUTE:
+        case INLINE_SUBSCRIPT:
+            return 5;
+        case INLINE_NONE:
+            Py_UNREACHABLE();
+    }
+    Py_UNREACHABLE();
+}
+
+static void
+copy_uninlined_site(_PyUOpInstruction *output, const _PyUOpInstruction *input, InlineKind kind)
+{
+    assert(kind != INLINE_NONE);
+    *output = *input;
+    // Function pointers and feedback versions are optimizer-only. The explicit
+    // call bridge still needs its return offset.
+    output->operand0 = kind == INLINE_CALL ? (uint32_t)input->operand0 : 0;
+    output->operand1 = 0;
+}
+
+static bool
+inlineable_function(PyFunctionObject *func, int budget)
+{
+    PyCodeObject *code = (PyCodeObject *)func->func_code;
+    int size = (int)Py_SIZE(code);
+    return _PyCode_IsJITEligible(code) &&
+           func->vectorcall == _PyFunction_Vectorcall &&
+           _PyFunction_IsVersionValid(func->func_version) &&
+           size <= MAX_INLINE_CODE_SIZE && size <= budget;
+}
+
+// On success, return the inlinee length and transfer ownership of its uop
+// buffer through `uops_out`. Return 0 if the function cannot be translated,
+// or -1 on error.
+static int
+translate_inlinee(PyCodeObject *code, _PyBloomFilter *dependencies, _PyUOpInstruction **uops_out)
+{
+    *uops_out = NULL;
+    _Py_CODEUNIT *bytecode = _PyCode_CODE(code);
+    int capacity = estimate_uop_buffer_length(code, bytecode);
+    if (capacity <= 0) {
+        return capacity;
+    }
+    _PyUOpInstruction *uops = PyMem_Malloc((size_t)capacity * sizeof(*uops));
+    if (uops == NULL) {
+        PyErr_NoMemory();
+        return -1;
+    }
+    int length = translate_bytecode_to_uops(code, bytecode, uops, capacity, dependencies);
+    if (length <= 0) {
+        PyMem_Free(uops);
+        return length;
+    }
+    *uops_out = uops;
+    return length;
+}
+
+static int
+inline_method_calls(
+    _PyUOpInstruction *input, int length,
+    _PyUOpInstruction *output, int output_capacity,
+    int *budget, _PyBloomFilter *dependencies, bool *did_inline)
+{
+    uint16_t *index_map = PyMem_Malloc((size_t)(length + 1) * sizeof(*index_map));
+    UOpInlineEdge *edges = PyMem_Malloc((size_t)output_capacity * sizeof(*edges));
+    int result = -1;
+    if (index_map == NULL || edges == NULL) {
+        PyErr_NoMemory();
+        goto done;
+    }
+
+    int output_length = 0;
+    int edge_count = 0;
+    *did_inline = false;
+    for (int i = 0; i < length; i++) {
+        if (output_length >= output_capacity || output_length > UINT16_MAX) {
+            goto too_large;
+        }
+        index_map[i] = (uint16_t)output_length;
+        _PyUOpInstruction *site = &input[i];
+        InlineKind kind = inline_kind(site->opcode);
+        PyFunctionObject *func = kind == INLINE_NONE ? NULL : (PyFunctionObject *)(uintptr_t)site->operand1;
+        if (kind == INLINE_NONE || func == NULL || !inlineable_function(func, *budget)) {
+            if (kind == INLINE_NONE) {
+                output[output_length] = *site;
+            }
+            else {
+                copy_uninlined_site(&output[output_length], site, kind);
+            }
+            if (site->format == UOP_FORMAT_JUMP) {
+                assert(edge_count < output_capacity);
+                edges[edge_count++] = (UOpInlineEdge){
+                    .instruction = &output[output_length],
+                    .target = site->jump_target,
+                };
+            }
+            output_length++;
+            continue;
+        }
+
+        assert(site->format == UOP_FORMAT_TARGET);
+        PyCodeObject *callee_code = (PyCodeObject *)func->func_code;
+        _PyUOpInstruction *callee_uops;
+        int callee_length = translate_inlinee(callee_code, dependencies, &callee_uops);
+        if (callee_length < 0) {
+            goto done;
+        }
+        int overhead = inline_overhead(kind);
+        int inline_length = overhead + callee_length - 1;
+        int remaining_input = length - i - 1;
+        if (callee_length <= 1 || inline_length > output_capacity - output_length - remaining_input) {
+            PyMem_Free(callee_uops);
+            copy_uninlined_site(&output[output_length++], site, kind);
+            continue;
+        }
+
+        uint32_t feedback_version = (uint32_t)(site->operand0 >> 32);
+        assert((uint32_t)site->operand0 <= UINT16_MAX);
+        uint16_t return_offset = (uint16_t)(uint32_t)site->operand0;
+        if (kind != INLINE_INIT) {
+            assert(feedback_version == 0 || feedback_version == func->func_version);
+        }
+        uint32_t target = site->target;
+        int inline_start = output_length;
+#define EMIT_INLINE(OPCODE, OPARG, OPERAND0) \
+        output[output_length++] = (_PyUOpInstruction){ \
+            .opcode = (OPCODE), \
+            .oparg = (OPARG), \
+            .format = UOP_FORMAT_TARGET, \
+            .target = target, \
+            .operand0 = (OPERAND0), \
+        }
+        switch (kind) {
+            case INLINE_INIT:
+                EMIT_INLINE(_CHECK_PEP_523, 0, 0);
+                EMIT_INLINE(_CHECK_OBJECT, site->oparg, feedback_version);
+                EMIT_INLINE(_CHECK_RECURSION_REMAINING, 0, 0);
+                EMIT_INLINE(_ALLOCATE_OBJECT, site->oparg, 0);
+                EMIT_INLINE(_CREATE_INIT_FRAME, site->oparg, 0);
+                EMIT_INLINE(_PUSH_FRAME, 0, 0);
+                break;
+            case INLINE_PROPERTY:
+            case INLINE_GETATTRIBUTE: {
+                int frame_opcode = kind == INLINE_PROPERTY ? _LOAD_ATTR_PROPERTY_FRAME : _LOAD_ATTR_GETATTRIBUTE_OVERRIDDEN_FRAME;
+                EMIT_INLINE(_CHECK_PEP_523, 0, 0);
+                EMIT_INLINE(frame_opcode, site->oparg, feedback_version);
+                output[output_length - 1].operand1 = (uintptr_t)func;
+                EMIT_INLINE(_SAVE_RETURN_OFFSET, return_offset, 0);
+                EMIT_INLINE(_PUSH_FRAME, 0, 0);
+                break;
+            }
+            case INLINE_SUBSCRIPT:
+                EMIT_INLINE(_CHECK_PEP_523, 0, 0);
+                EMIT_INLINE(_BINARY_OP_SUBSCR_CHECK_FUNC_INLINE, 0, feedback_version);
+                EMIT_INLINE(_BINARY_OP_SUBSCR_INIT_CALL, 0, 0);
+                EMIT_INLINE(_PUSH_FRAME, 0, 0);
+                break;
+            case INLINE_CALL:
+                EMIT_INLINE(_CHECK_PEP_523, 0, 0);
+                if (feedback_version != 0) {
+                    int check_opcode = site->opcode == _CALL_TIER_TWO ? _CHECK_FUNCTION_VERSION : _CHECK_FUNCTION_VERSION_KW;
+                    EMIT_INLINE(check_opcode, site->oparg, feedback_version);
+                }
+                else {
+                    EMIT_INLINE(_CHECK_FUNCTION_VERSION_INLINE, 0, func->func_version);
+                    output[output_length - 1].operand1 = (uintptr_t)func;
+                }
+                EMIT_INLINE(_CHECK_STACK_SPACE_OPERAND, 0, callee_code->co_framesize);
+                EMIT_INLINE(_CHECK_RECURSION_REMAINING, 0, 0);
+                int frame_opcode = site->opcode == _CALL_TIER_TWO ? _PY_FRAME_GENERAL : _PY_FRAME_KW;
+                EMIT_INLINE(frame_opcode, site->oparg, 0);
+                EMIT_INLINE(_SAVE_RETURN_OFFSET, return_offset, 0);
+                EMIT_INLINE(_PUSH_FRAME, 0, 0);
+                break;
+            case INLINE_NONE:
+                Py_UNREACHABLE();
+        }
+        int entry_jump = output_length++;
+        int shim_start = -1;
+        if (kind == INLINE_INIT) {
+            shim_start = output_length;
+            EMIT_INLINE(_EXIT_INIT_CHECK, 0, 0);
+            output[output_length - 1].target = 0;
+            EMIT_INLINE(_MAKE_HEAP_SAFE, 0, 0);
+            EMIT_INLINE(_RETURN_VALUE, 0, 0);
+            assert(edge_count < output_capacity);
+            output[output_length] = (_PyUOpInstruction){
+                .opcode = _JUMP,
+                .format = UOP_FORMAT_JUMP,
+            };
+            edges[edge_count++] = (UOpInlineEdge){
+                .instruction = &output[output_length++],
+                .target = i + 1,
+            };
+        }
+        int body_start = output_length;
+        assert(body_start - inline_start == overhead);
+        output[entry_jump] = (_PyUOpInstruction){
+            .opcode = _JUMP,
+            .format = UOP_FORMAT_JUMP,
+            .jump_target = (uint16_t)body_start,
+        };
+#undef EMIT_INLINE
+
+        assert(callee_uops[0].opcode == _START_EXECUTOR);
+        for (int j = 1; j < callee_length; j++) {
+            _PyUOpInstruction inst = callee_uops[j];
+            if (inst.opcode == _DYNAMIC_EXIT) {
+                inst = (_PyUOpInstruction){
+                    .opcode = _JUMP,
+                    .format = UOP_FORMAT_JUMP,
+                };
+                if (kind == INLINE_INIT) {
+                    inst.jump_target = (uint16_t)shim_start;
+                }
+                else {
+                    assert(edge_count < output_capacity);
+                    edges[edge_count++] = (UOpInlineEdge){
+                        .instruction = &output[output_length],
+                        .target = i + 1,
+                    };
+                }
+            }
+            else if (inst.format == UOP_FORMAT_JUMP) {
+                assert(inst.jump_target > 0 && inst.jump_target < callee_length);
+                inst.jump_target = (uint16_t)(body_start + inst.jump_target - 1);
+            }
+            output[output_length++] = inst;
+        }
+        PyMem_Free(callee_uops);
+        _Py_BloomFilter_Add(dependencies, func);
+        *budget -= (int)Py_SIZE(callee_code);
+        *did_inline = true;
+    }
+    if (output_length > UINT16_MAX) {
+        goto too_large;
+    }
+    index_map[length] = (uint16_t)output_length;
+    for (int i = 0; i < edge_count; i++) {
+        int target = edges[i].target;
+        if (target < 0 || target > length) {
+            goto too_large;
+        }
+        edges[i].instruction->jump_target = index_map[target];
+    }
+    result = output_length;
+    goto done;
+
+too_large:
+    result = 0;
+
+done:
+    PyMem_Free(index_map);
+    PyMem_Free(edges);
+    return result;
+}
+
+#endif  // !Py_GIL_DISABLED
 
 #define UNSET_BIT(array, bit) (array[(bit)>>5] &= ~(1<<((bit)&31)))
 #define SET_BIT(array, bit) (array[(bit)>>5] |= (1<<((bit)&31)))
 #define BIT_IS_SET(array, bit) (array[(bit)>>5] & (1<<((bit)&31)))
-
-/* Count the number of unused uops and exits
-*/
-static int
-count_exits(_PyUOpInstruction *buffer, int length)
-{
-    int exit_count = 0;
-    for (int i = 0; i < length; i++) {
-        uint16_t base_opcode = _PyUop_Uncached[buffer[i].opcode];
-        if (base_opcode == _EXIT_TRACE || base_opcode == _DYNAMIC_EXIT) {
-            exit_count++;
-        }
-    }
-    return exit_count;
-}
 
 /* The number of cached registers at any exit (`EXIT_IF` or `DEOPT_IF`)
  * This is the number of cached at entries at start, unless the uop is
@@ -1314,26 +1246,28 @@ get_cached_entries_for_side_exit(_PyUOpInstruction *inst)
     Py_UNREACHABLE();
 }
 
-static void make_exit(_PyUOpInstruction *inst, int opcode, int target, bool is_control_flow)
+static void
+make_exit(_PyUOpInstruction *inst, int opcode, int target)
 {
     assert(opcode > MAX_UOP_ID && opcode <= MAX_UOP_REGS_ID);
+    assert(target >= 0);
     inst->opcode = opcode;
     inst->oparg = 0;
     inst->operand0 = 0;
     inst->format = UOP_FORMAT_TARGET;
     inst->target = target;
-    inst->operand1 = is_control_flow;
+    inst->operand1 = 0;
 #ifdef Py_STATS
-    inst->fitness = 0;
     inst->execution_count = 0;
 #endif
 }
 
-/* Convert implicit exits, errors and deopts
- * into explicit ones. */
+// Convert implicit exits, errors, and deopts into explicit uops.
 static int
-prepare_for_execution(_PyUOpInstruction *buffer, int length)
+prepare_for_execution(_PyUOpInstruction *buffer, int length, int capacity)
 {
+    assert(length > 0);
+    assert(length <= capacity);
     int32_t current_jump = -1;
     int32_t current_jump_target = -1;
     int32_t current_error = -1;
@@ -1357,10 +1291,18 @@ prepare_for_execution(_PyUOpInstruction *buffer, int length)
         _PyUOpInstruction *inst = &buffer[i];
         int base_opcode = _PyUop_Uncached[inst->opcode];
         assert(inst->opcode != _NOP);
-        int32_t target = (int32_t)uop_get_target(inst);
+        int32_t target = inst->format == UOP_FORMAT_TARGET ? (int32_t)uop_get_target(inst) : -1;
+        int32_t error_target = target;
+        if ((_PyUop_Flags[base_opcode] & HAS_ERROR_FLAG) &&
+            inst->format == UOP_FORMAT_JUMP)
+        {
+            error_target = inst->error_target;
+        }
         uint16_t exit_flags = _PyUop_Flags[base_opcode] & (HAS_EXIT_FLAG | HAS_DEOPT_FLAG | HAS_PERIODIC_FLAG);
-        if (exit_flags) {
-            uint16_t base_exit_op = _EXIT_TRACE;
+        // A translated bytecode branch already has an in-executor target.
+        // Other exits still leave the method.
+        if (exit_flags && inst->format != UOP_FORMAT_JUMP) {
+            uint16_t base_exit_op = _EXIT;
             if (exit_flags & HAS_DEOPT_FLAG) {
                 base_exit_op = _DEOPT;
             }
@@ -1368,15 +1310,14 @@ prepare_for_execution(_PyUOpInstruction *buffer, int length)
                 base_exit_op = _HANDLE_PENDING_AND_DEOPT;
             }
             int32_t jump_target = target;
-            if (dynamic_exit_uop[base_opcode]) {
-                base_exit_op = _DYNAMIC_EXIT;
-            }
             int exit_depth = get_cached_entries_for_side_exit(inst);
             assert(_PyUop_Caching[base_exit_op].entries[exit_depth].opcode > 0);
             int16_t exit_op = _PyUop_Caching[base_exit_op].entries[exit_depth].opcode;
-            bool is_control_flow = (base_opcode == _GUARD_IS_FALSE_POP || base_opcode == _GUARD_IS_TRUE_POP || is_for_iter_test[base_opcode]);
             if (jump_target != current_jump_target || current_exit_op != exit_op) {
-                make_exit(&buffer[next_spare], exit_op, jump_target, is_control_flow);
+                if (next_spare >= capacity || next_spare > UINT16_MAX) {
+                    return 0;
+                }
+                make_exit(&buffer[next_spare], exit_op, jump_target);
                 current_exit_op = exit_op;
                 current_jump_target = jump_target;
                 current_jump = next_spare;
@@ -1386,14 +1327,18 @@ prepare_for_execution(_PyUOpInstruction *buffer, int length)
             buffer[i].format = UOP_FORMAT_JUMP;
         }
         if (_PyUop_Flags[base_opcode] & HAS_ERROR_FLAG) {
-            int popped = (_PyUop_Flags[base_opcode] & HAS_ERROR_NO_POP_FLAG) ?
-                0 : _PyUop_num_popped(base_opcode, inst->oparg);
-            if (target != current_error_target || popped != current_popped) {
+            int popped = (_PyUop_Flags[base_opcode] & HAS_ERROR_NO_POP_FLAG) ? 0 :
+                         _PyUop_num_popped(base_opcode, inst->oparg);
+            assert(error_target >= 0);
+            if (error_target != current_error_target || popped != current_popped) {
+                if (next_spare >= capacity || next_spare > UINT16_MAX) {
+                    return 0;
+                }
                 current_popped = popped;
                 current_error = next_spare;
-                current_error_target = target;
-                make_exit(&buffer[next_spare], _ERROR_POP_N_r00, 0, false);
-                buffer[next_spare].operand0 = target;
+                current_error_target = error_target;
+                make_exit(&buffer[next_spare], _ERROR_POP_N_r00, 0);
+                buffer[next_spare].operand0 = error_target;
                 next_spare++;
             }
             buffer[i].error_target = current_error;
@@ -1402,30 +1347,27 @@ prepare_for_execution(_PyUOpInstruction *buffer, int length)
                 buffer[i].jump_target = 0;
             }
         }
-        if (base_opcode == _JUMP_TO_TOP) {
-            assert(_PyUop_Uncached[buffer[0].opcode] == _START_EXECUTOR);
-            buffer[i].format = UOP_FORMAT_JUMP;
-            buffer[i].jump_target = 1;
-        }
     }
     return next_spare;
 }
 
-/* Executor side exits */
-
 static _PyExecutorObject *
-allocate_executor(int exit_count, int length)
+allocate_executor(int length)
 {
-    int size = exit_count*sizeof(_PyExitData) + length*sizeof(_PyUOpInstruction);
-    _PyExecutorObject *res = PyObject_GC_NewVar(_PyExecutorObject, &_PyUOpExecutor_Type, size);
-    if (res == NULL) {
+    assert(length > 0);
+    Py_ssize_t uops_size = (Py_ssize_t)length * sizeof(_PyUOpInstruction);
+    _PyExecutorObject *executor = PyObject_NewVar(_PyExecutorObject, &_PyUOpExecutor_Type, uops_size);
+    if (executor == NULL) {
         return NULL;
     }
-    res->trace = (_PyUOpInstruction *)(res->exits + exit_count);
-    res->code_size = length;
-    res->exit_count = exit_count;
-    res->jit_registration = NULL;
-    return res;
+    executor->code_weakref = NULL;
+    executor->bloom_array_idx = -1;
+    _PyExecutor_SetValid(executor, false);
+    executor->code_size = (uint32_t)length;
+    executor->jit_size = 0;
+    executor->jit_code = NULL;
+    executor->jit_registration = NULL;
+    return executor;
 }
 
 #ifdef Py_DEBUG
@@ -1445,17 +1387,10 @@ target_unused(int opcode)
 static void
 sanity_check(_PyExecutorObject *executor)
 {
-    for (uint32_t i = 0; i < executor->exit_count; i++) {
-        _PyExitData *exit = &executor->exits[i];
-        CHECK(exit->target < (1 << 25));
-    }
-    bool ended = false;
     uint32_t i = 0;
-    CHECK(_PyUop_Uncached[executor->trace[0].opcode] == _START_EXECUTOR ||
-        _PyUop_Uncached[executor->trace[0].opcode] == _COLD_EXIT ||
-        _PyUop_Uncached[executor->trace[0].opcode] == _COLD_DYNAMIC_EXIT);
+    CHECK(_PyUop_Uncached[executor->uops[0].opcode] == _START_EXECUTOR);
     for (; i < executor->code_size; i++) {
-        const _PyUOpInstruction *inst = &executor->trace[i];
+        const _PyUOpInstruction *inst = &executor->uops[i];
         uint16_t opcode = inst->opcode;
         uint16_t base_opcode = _PyUop_Uncached[opcode];
         CHECK(opcode > MAX_UOP_ID);
@@ -1474,80 +1409,28 @@ sanity_check(_PyExecutorObject *executor)
             CHECK(inst->format == UOP_FORMAT_JUMP);
             CHECK(inst->error_target < executor->code_size);
         }
-        if (is_terminator(inst)) {
-            ended = true;
-            i++;
-            break;
-        }
-    }
-    CHECK(ended);
-    for (; i < executor->code_size; i++) {
-        const _PyUOpInstruction *inst = &executor->trace[i];
-        uint16_t base_opcode = _PyUop_Uncached[inst->opcode];
-        CHECK(
-            base_opcode == _DEOPT ||
-            base_opcode == _HANDLE_PENDING_AND_DEOPT ||
-            base_opcode == _EXIT_TRACE ||
-            base_opcode == _ERROR_POP_N ||
-            base_opcode == _DYNAMIC_EXIT);
     }
 }
 
 #undef CHECK
 #endif
 
-/* Makes an executor from a buffer of uops.
- * Account for the buffer having gaps and NOPs by computing a "used"
- * bit vector and only copying the used uops. Here "used" means reachable
- * and not a NOP.
- */
+// Compile `buffer`, then make the complete executor visible to invalidation.
 static _PyExecutorObject *
-make_executor_from_uops(_PyThreadStateImpl *tstate, _PyUOpInstruction *buffer, int length, const _PyBloomFilter *dependencies)
+make_executor_from_uops(_PyUOpInstruction *buffer, int length, const _PyBloomFilter *dependencies, PyCodeObject *code)
 {
-    int exit_count = count_exits(buffer, length);
-    _PyExecutorObject *executor = allocate_executor(exit_count, length);
+    _PyExecutorObject *executor = allocate_executor(length);
     if (executor == NULL) {
         return NULL;
     }
 
-    /* Initialize exits */
-    int chain_depth = tstate->jit_tracer_state->initial_state.chain_depth;
-    _PyExecutorObject *cold = _PyExecutor_GetColdExecutor();
-    _PyExecutorObject *cold_dynamic = _PyExecutor_GetColdDynamicExecutor();
-    cold->vm_data.chain_depth = chain_depth;
-    PyInterpreterState *interp = tstate->base.interp;
-    for (int i = 0; i < exit_count; i++) {
-        executor->exits[i].index = i;
-        executor->exits[i].temperature = initial_temperature_backoff_counter(&interp->opt_config);
-    }
-    int next_exit = exit_count-1;
-    _PyUOpInstruction *dest = (_PyUOpInstruction *)&executor->trace[length];
     assert(_PyUop_Uncached[buffer[0].opcode] == _START_EXECUTOR);
-    buffer[0].operand0 = (uint64_t)executor;
-    for (int i = length-1; i >= 0; i--) {
-        uint16_t base_opcode = _PyUop_Uncached[buffer[i].opcode];
-        dest--;
-        *dest = buffer[i];
-        if (base_opcode == _EXIT_TRACE || base_opcode == _DYNAMIC_EXIT) {
-            _PyExitData *exit = &executor->exits[next_exit];
-            exit->target = buffer[i].target;
-            dest->operand0 = (uint64_t)exit;
-            exit->executor = base_opcode == _EXIT_TRACE ? cold : cold_dynamic;
-            exit->is_dynamic = (char)(base_opcode == _DYNAMIC_EXIT);
-            exit->is_control_flow = (char)buffer[i].operand1;
-            next_exit--;
+    memcpy(executor->uops, buffer, (size_t)length * sizeof(_PyUOpInstruction));
+    executor->uops[0].operand0 = (uint64_t)executor;
+    for (int i = 0; i < length; i++) {
+        if (_PyUop_Uncached[executor->uops[i].opcode] == _EXIT) {
+            executor->uops[i].operand0 = executor->uops[i].target;
         }
-    }
-    assert(next_exit == -1);
-    assert(dest == executor->trace);
-    assert(_PyUop_Uncached[dest->opcode] == _START_EXECUTOR);
-    // Note: we MUST track it here before any Py_DECREF(executor) or
-    // linking of executor. Otherwise, the GC tries to untrack a
-    // still untracked object during dealloc.
-    _PyObject_GC_TRACK(executor);
-    if (_Py_ExecutorInit(executor, dependencies) < 0) {
-        Py_DECREF(executor);
-        return NULL;
     }
 #ifdef Py_DEBUG
     char *python_lltrace = Py_GETENV("PYTHON_LLTRACE");
@@ -1556,33 +1439,32 @@ make_executor_from_uops(_PyThreadStateImpl *tstate, _PyUOpInstruction *buffer, i
         lltrace = *python_lltrace - '0';  // TODO: Parse an int and all that
     }
     if (lltrace >= 2) {
-        printf("Optimized trace (length %d):\n", length);
+        printf("Optimized uops (length %d):\n", length);
         for (int i = 0; i < length; i++) {
             printf("%4d OPTIMIZED: ", i);
-            _PyUOpPrint(&executor->trace[i]);
+            _PyUOpPrint(&executor->uops[i]);
             printf("\n");
         }
     }
     sanity_check(executor);
 #endif
 #ifdef _Py_JIT
-    executor->jit_code = NULL;
-    executor->jit_size = 0;
-    // This is initialized to false so we can prevent the executor
-    // from being immediately detected as cold and invalidated.
-    executor->vm_data.cold = false;
-    if (_PyJIT_Compile(executor, executor->trace, length)) {
+    if (_PyJIT_Compile(executor, executor->uops, length)) {
         Py_DECREF(executor);
         return NULL;
     }
 #endif
+    executor->code_weakref = PyWeakref_NewRef((PyObject *)code, NULL);
+    if (executor->code_weakref == NULL || link_executor(executor, dependencies) < 0) {
+        Py_DECREF(executor);
+        return NULL;
+    }
     return executor;
 }
 
 #ifdef Py_STATS
-/* Returns the effective trace length.
- * Ignores NOPs and trailing exit and error handling.*/
-int effective_trace_length(_PyUOpInstruction *buffer, int length)
+// Return the number of non-NOP uops.
+int effective_uop_count(_PyUOpInstruction *buffer, int length)
 {
     int nop_count = 0;
     for (int i = 0; i < length; i++) {
@@ -1590,139 +1472,426 @@ int effective_trace_length(_PyUOpInstruction *buffer, int length)
         if (opcode == _NOP) {
             nop_count++;
         }
-        if (is_terminator(&buffer[i])) {
-            return i+1-nop_count;
-        }
     }
-    Py_FatalError("No terminating instruction");
-    Py_UNREACHABLE();
+    return length - nop_count;
 }
 #endif
 
+
+typedef struct {
+    _PyUOpInstruction *instruction;
+    uint16_t target;
+    uint8_t depth;
+} UOpJumpEdge;
+
+static bool
+cache_depth_merge(int8_t *depth, int incoming)
+{
+    assert(incoming >= 0 && incoming <= MAX_CACHED_REGISTER);
+    // Keep the shallowest incoming cache. Deeper edges spill in the
+    // trampolines emitted after allocation.
+    if (*depth < 0 || incoming < *depth) {
+        *depth = (int8_t)incoming;
+        return true;
+    }
+    return false;
+}
+
+static int
+cache_edge_depth(int uop, const _PyUopTOSentry *entry)
+{
+    if (uop == _JUMP) {
+        return entry->output;
+    }
+    assert(_PyUop_Flags[uop] & HAS_EXIT_FLAG);
+    return entry->exit;
+}
+
+static int
+remove_redundant_bookkeeping(_PyUOpInstruction *buffer, int length)
+{
+    uint16_t *index_map = PyMem_Malloc((size_t)(length + 1) * sizeof(*index_map));
+    uint8_t *block_starts = PyMem_Malloc((size_t)length);
+    if (index_map == NULL || block_starts == NULL) {
+        PyMem_Free(index_map);
+        PyMem_Free(block_starts);
+        PyErr_NoMemory();
+        return -1;
+    }
+    uop_find_block_starts(buffer, length, block_starts);
+
+    int write = 0;
+    bool pending_set_ip = false;
+    bool may_have_escaped = true;
+    _PyUOpInstruction set_ip;
+    for (int i = 0; i < length; i++) {
+        if (block_starts[i]) {
+            pending_set_ip = false;
+            may_have_escaped = true;
+        }
+        assert(write <= UINT16_MAX);
+        index_map[i] = (uint16_t)write;
+        int opcode = buffer[i].opcode;
+        if (opcode == _SET_IP) {
+            set_ip = buffer[i];
+            pending_set_ip = true;
+            continue;
+        }
+        if (opcode == _CHECK_VALIDITY) {
+            if (!may_have_escaped) {
+                continue;
+            }
+            may_have_escaped = false;
+        }
+        else if ((_PyUop_Flags[opcode] & HAS_ESCAPES_FLAG) ||
+                 opcode == _PUSH_FRAME)
+        {
+            if (pending_set_ip) {
+                buffer[write++] = set_ip;
+                pending_set_ip = false;
+            }
+            may_have_escaped = true;
+        }
+        buffer[write++] = buffer[i];
+        if (opcode == _START_EXECUTOR) {
+            may_have_escaped = false;
+        }
+    }
+    assert(write <= UINT16_MAX);
+    index_map[length] = (uint16_t)write;
+    for (int i = 0; i < write; i++) {
+        if (buffer[i].format == UOP_FORMAT_JUMP) {
+            buffer[i].jump_target = index_map[buffer[i].jump_target];
+        }
+    }
+
+    PyMem_Free(index_map);
+    PyMem_Free(block_starts);
+    return write;
+}
+
+static int
+remove_redundant_jumps(_PyUOpInstruction *buffer, int length)
+{
+    uint16_t *index_map = PyMem_Malloc((size_t)(length + 1) * sizeof(*index_map));
+    if (index_map == NULL) {
+        PyErr_NoMemory();
+        return -1;
+    }
+
+    int write = 0;
+    for (int i = 0; i < length; i++) {
+        assert(write <= UINT16_MAX);
+        index_map[i] = (uint16_t)write;
+        if (_PyUop_Uncached[buffer[i].opcode] == _JUMP &&
+            buffer[i].format == UOP_FORMAT_JUMP &&
+            buffer[i].jump_target == i + 1)
+        {
+            continue;
+        }
+        buffer[write++] = buffer[i];
+    }
+    assert(write <= UINT16_MAX);
+    index_map[length] = (uint16_t)write;
+    for (int i = 0; i < write; i++) {
+        if (buffer[i].format == UOP_FORMAT_JUMP) {
+            assert(buffer[i].jump_target < length);
+            buffer[i].jump_target = index_map[buffer[i].jump_target];
+        }
+    }
+
+    PyMem_Free(index_map);
+    return write;
+}
+
+static void
+analyze_cache_depths(const _PyUOpInstruction *buffer, int length, const uint8_t *block_starts, int8_t *entry_depths)
+{
+    memset(entry_depths, -1, (size_t)length);
+    entry_depths[0] = 0;
+    bool changed;
+    do {
+        changed = false;
+        for (int start = 0; start < length; start++) {
+            if (!block_starts[start] || entry_depths[start] < 0) {
+                continue;
+            }
+            int depth = entry_depths[start];
+            for (int i = start; i < length && (i == start || !block_starts[i]); i++) {
+                int uop = buffer[i].opcode;
+                if (uop == _NOP) {
+                    continue;
+                }
+                int input = _PyUop_Caching[uop].best[depth];
+                const _PyUopTOSentry *entry = &_PyUop_Caching[uop].entries[input];
+                assert(entry->opcode > 0);
+                if (buffer[i].format == UOP_FORMAT_JUMP) {
+                    int target = buffer[i].jump_target;
+                    changed |= cache_depth_merge(&entry_depths[target], cache_edge_depth(uop, entry));
+                }
+                depth = entry->output;
+            }
+        }
+    } while (changed);
+    for (int i = 0; i < length; i++) {
+        if (block_starts[i] && entry_depths[i] < 0) {
+            entry_depths[i] = 0;
+        }
+    }
+}
+
+static bool
+emit_cache_adjustment(_PyUOpInstruction **write, _PyUOpInstruction *limit, int from_depth, int to_depth)
+{
+    if (from_depth == to_depth) {
+        return true;
+    }
+    if (*write >= limit) {
+        return false;
+    }
+    **write = (_PyUOpInstruction){
+        .opcode = _PyUop_SpillsAndReloads[from_depth][to_depth],
+        .format = UOP_FORMAT_TARGET,
+    };
+    assert((*write)->opcode != 0);
+    (*write)++;
+    return true;
+}
 
 static int
 stack_allocate(_PyUOpInstruction *buffer, _PyUOpInstruction *output, int length)
 {
     assert(buffer[0].opcode == _START_EXECUTOR);
-    /* The input buffer and output buffers will overlap.
-       Make sure that we can move instructions to the output
-       without overwriting the input. */
-    if (buffer == output) {
-        // This can only happen if optimizer has not been run
-        for (int i = 0; i < length; i++) {
-            buffer[i + UOP_MAX_TRACE_LENGTH] = buffer[i];
-        }
-        buffer += UOP_MAX_TRACE_LENGTH;
+    // Input and output share one allocation. Stop before output overwrites the
+    // input that remains to be read.
+    assert(output < buffer);
+    _PyUOpInstruction *limit = buffer;
+    uint16_t *index_map = PyMem_Malloc((size_t)(length + 1) * sizeof(*index_map));
+    UOpJumpEdge *edges = PyMem_Malloc((size_t)length * sizeof(*edges));
+    uint8_t *block_starts = PyMem_Malloc((size_t)length);
+    int8_t *entry_depths = PyMem_Malloc((size_t)length);
+    int result = -1;
+    if (index_map == NULL || edges == NULL || block_starts == NULL || entry_depths == NULL) {
+        PyErr_NoMemory();
+        goto done;
     }
-    else {
-        assert(output + UOP_MAX_TRACE_LENGTH == buffer);
-    }
+    uop_find_block_starts(buffer, length, block_starts);
+    analyze_cache_depths(buffer, length, block_starts, entry_depths);
+
+    int edge_count = 0;
     int depth = 0;
     _PyUOpInstruction *write = output;
     for (int i = 0; i < length; i++) {
+        if (block_starts[i]) {
+            depth = entry_depths[i];
+        }
+        if (write - output > UINT16_MAX) {
+            goto too_large;
+        }
+        index_map[i] = (uint16_t)(write - output);
         int uop = buffer[i].opcode;
         if (uop == _NOP) {
             continue;
         }
-        int new_depth = _PyUop_Caching[uop].best[depth];
-        if (new_depth != depth) {
-            write->opcode = _PyUop_SpillsAndReloads[depth][new_depth];
-            assert(write->opcode != 0);
-            write->format = UOP_FORMAT_TARGET;
-            write->oparg = 0;
-            write->target = 0;
-            write++;
-            depth = new_depth;
+        int input = _PyUop_Caching[uop].best[depth];
+        if (!emit_cache_adjustment(&write, limit, depth, input) || write >= limit) {
+            goto too_large;
         }
+        depth = input;
         *write = buffer[i];
-        uint16_t new_opcode = _PyUop_Caching[uop].entries[depth].opcode;
-        assert(new_opcode != 0);
-        write->opcode = new_opcode;
+        const _PyUopTOSentry *entry = &_PyUop_Caching[uop].entries[depth];
+        assert(entry->opcode > 0);
+        write->opcode = entry->opcode;
+        if (write->format == UOP_FORMAT_JUMP) {
+            assert(edge_count < length);
+            edges[edge_count++] = (UOpJumpEdge){
+                .instruction = write,
+                .target = write->jump_target,
+                .depth = (uint8_t)cache_edge_depth(uop, entry),
+            };
+        }
         write++;
-        depth = _PyUop_Caching[uop].entries[depth].output;
+        depth = entry->output;
     }
-    return (int)(write - output);
+    if (write - output > UINT16_MAX) {
+        goto too_large;
+    }
+    index_map[length] = (uint16_t)(write - output);
+
+    // Only disagreeing edges need a tiny spill-and-jump trampoline.
+    for (int i = 0; i < edge_count; i++) {
+        UOpJumpEdge *edge = &edges[i];
+        assert(block_starts[edge->target]);
+        int target_depth = entry_depths[edge->target];
+        uint16_t target = index_map[edge->target];
+        if (edge->depth == target_depth) {
+            edge->instruction->jump_target = target;
+            continue;
+        }
+        if (write - output > UINT16_MAX) {
+            goto too_large;
+        }
+        edge->instruction->jump_target = (uint16_t)(write - output);
+        if (!emit_cache_adjustment(&write, limit, edge->depth, target_depth) || write >= limit) {
+            goto too_large;
+        }
+        const _PyUopTOSentry *jump = &_PyUop_Caching[_JUMP].entries[target_depth];
+        assert(jump->opcode > 0);
+        *write++ = (_PyUOpInstruction){
+            .opcode = jump->opcode,
+            .format = UOP_FORMAT_JUMP,
+            .jump_target = target,
+        };
+    }
+
+    result = (int)(write - output);
+    goto done;
+
+too_large:
+    result = 0;
+
+done:
+    PyMem_Free(index_map);
+    PyMem_Free(edges);
+    PyMem_Free(block_starts);
+    PyMem_Free(entry_depths);
+    return result;
 }
 
 static int
-uop_optimize(
-    _PyInterpreterFrame *frame,
-    PyThreadState *tstate,
-    _PyExecutorObject **exec_ptr,
-    bool progress_needed)
+uop_optimize(_PyInterpreterFrame *frame, _Py_CODEUNIT *bytecode, _PyExecutorObject **executor_ptr)
 {
-    _PyThreadStateImpl *_tstate = (_PyThreadStateImpl *)tstate;
-    assert(_tstate->jit_tracer_state != NULL);
-    _PyUOpInstruction *buffer = _tstate->jit_tracer_state->code_buffer.start;
     OPT_STAT_INC(attempts);
-    bool is_noopt = !tstate->interp->opt_config.uops_optimize_enabled;
-    int curr_stackentries = _tstate->jit_tracer_state->initial_state.stack_depth;
-    int length = uop_buffer_length(&_tstate->jit_tracer_state->code_buffer);
-    if (length <= CODE_SIZE_NO_PROGRESS) {
-        return 0;
-    }
-    assert(length > 0);
-    assert(length < UOP_MAX_TRACE_LENGTH);
-    OPT_STAT_INC(traces_created);
-
     _PyBloomFilter dependencies;
     _Py_BloomFilter_Init(&dependencies);
-    if (!is_noopt) {
-        _PyUOpInstruction *output = &_tstate->jit_tracer_state->uop_array[UOP_MAX_TRACE_LENGTH];
-        length = _Py_uop_analyze_and_optimize(
-            _tstate, buffer, length, curr_stackentries,
-            output, &dependencies);
-
-        if (length <= 0) {
-            return length;
-        }
-        buffer = output;
+    PyCodeObject *code = _PyFrame_GetCode(frame);
+    assert(bytecode == _PyFrame_GetBytecode(frame));
+    int buffer_size = estimate_uop_buffer_length(code, bytecode);
+    if (buffer_size <= 0) {
+        return buffer_size;
     }
-    assert(length < UOP_MAX_TRACE_LENGTH);
+#ifndef Py_GIL_DISABLED
+    buffer_size = Py_MAX(buffer_size, MIN_INLINE_BUFFER_SIZE);
+#endif
+    _PyUOpInstruction *storage = PyMem_Malloc((size_t)buffer_size * 3 * sizeof(_PyUOpInstruction));
+    if (storage == NULL) {
+        PyErr_NoMemory();
+        return -1;
+    }
+    int result = -1;
+    _PyUOpInstruction *buffer = storage + buffer_size * 2;
+    int length = translate_bytecode_to_uops(code, bytecode, buffer, buffer_size, &dependencies);
+    if (length <= 0) {
+        result = length;
+        goto done;
+    }
+    OPT_STAT_INC(traces_created);
     assert(length >= 1);
+
+#ifndef Py_GIL_DISABLED
+    if (_PyInterpreterState_GET()->opt_config.uops_optimize_enabled) {
+        _PyUOpInstruction *first = storage + buffer_size;
+        _PyUOpInstruction *second = storage + buffer_size * 2;
+        int inline_budget = MAX_INLINE_BUDGET - (int)Py_SIZE(code);
+        for (;;) {
+            _PyUOpInstruction *optimized = buffer == first ? second : first;
+            PyFunctionObject *function = _PyFrame_GetFunction(frame);
+            length = _Py_uop_analyze_and_optimize(function, buffer, length,
+                                                  optimized, buffer_size, &dependencies);
+            if (length <= 0) {
+                result = length;
+                goto done;
+            }
+            buffer = optimized;
+            _PyUOpInstruction *expanded = buffer == first ? second : first;
+            bool did_inline;
+            int expanded_length = inline_method_calls(buffer, length, expanded, buffer_size,
+                                                      &inline_budget, &dependencies, &did_inline);
+            if (expanded_length <= 0) {
+                result = expanded_length;
+                goto done;
+            }
+            buffer = expanded;
+            length = expanded_length;
+            if (!did_inline) {
+                break;
+            }
+        }
+    }
+#endif
+
     /* Fix up */
     for (int pc = 0; pc < length; pc++) {
         int opcode = buffer[pc].opcode;
         int oparg = buffer[pc].oparg;
-        if (oparg < _PyUop_Replication[opcode].stop && oparg >= _PyUop_Replication[opcode].start) {
-            buffer[pc].opcode = opcode + oparg + 1 - _PyUop_Replication[opcode].start;
-            assert(strncmp(_PyOpcode_uop_name[buffer[pc].opcode], _PyOpcode_uop_name[opcode], strlen(_PyOpcode_uop_name[opcode])) == 0);
+        if (opcode == _GUARD_IS_TRUE_POP || opcode == _GUARD_IS_FALSE_POP) {
+            // Lower only after inlining, so analysis can still fold branches.
+#ifdef Py_STACKREF_DEBUG
+            uintptr_t true_bits = _Py_STACKREF_TRUE_INDEX;
+            uintptr_t false_bits = _Py_STACKREF_FALSE_INDEX;
+#else
+            uintptr_t true_bits = (uintptr_t)&_Py_TrueStruct;
+            uintptr_t false_bits = (uintptr_t)&_Py_FalseStruct;
+#endif
+            for (int bit = 4; bit < 8; bit++) {
+                uintptr_t mask = (uintptr_t)1 << bit;
+                if ((true_bits ^ false_bits) & mask) {
+                    bool test_set = (true_bits & mask) != 0;
+                    test_set ^= opcode == _GUARD_IS_FALSE_POP;
+                    buffer[pc].opcode = opcode = test_set ? _GUARD_BIT_IS_SET_POP : _GUARD_BIT_IS_UNSET_POP;
+                    buffer[pc].oparg = oparg = bit;
+                    break;
+                }
+            }
         }
-        else if (_PyUop_Flags[opcode] & HAS_RECORDS_VALUE_FLAG) {
-            Py_XDECREF((PyObject *)(uintptr_t)buffer[pc].operand0);
-            buffer[pc].opcode = _NOP;
-        }
-        else if (is_terminator(&buffer[pc])) {
-            break;
+        ReplicationRange replication = _PyUop_Replication[opcode];
+        if (oparg >= replication.start && oparg < replication.stop) {
+            buffer[pc].opcode = opcode + oparg + 1 - replication.start;
+            size_t name_length = strlen(_PyOpcode_uop_name[opcode]);
+            assert(strncmp(_PyOpcode_uop_name[buffer[pc].opcode], _PyOpcode_uop_name[opcode], name_length) == 0);
         }
         assert(_PyOpcode_uop_name[buffer[pc].opcode]);
     }
-    // We've cleaned up the references in the buffer, so discard the code buffer
-    // to avoid doing it again during tracer cleanup
-    _PyJitUopBuffer *code_buffer = &_tstate->jit_tracer_state->code_buffer;
-    code_buffer->next = code_buffer->start;
 
-    OPT_HIST(effective_trace_length(buffer, length), optimized_trace_length_hist);
-    _PyUOpInstruction *output = &_tstate->jit_tracer_state->uop_array[0];
+    length = remove_redundant_bookkeeping(buffer, length);
+    if (length <= 0) {
+        result = length;
+        goto done;
+    }
+
+    OPT_HIST(effective_uop_count(buffer, length), optimized_trace_length_hist);
+    _PyUOpInstruction *output = storage;
     length = stack_allocate(buffer, output, length);
+    if (length <= 0) {
+        result = length;
+        goto done;
+    }
     buffer = output;
-    length = prepare_for_execution(buffer, length);
-    assert(length <= UOP_MAX_TRACE_LENGTH);
-    _PyExecutorObject *executor = make_executor_from_uops(
-        _tstate, buffer, length, &dependencies);
+    length = remove_redundant_jumps(buffer, length);
+    if (length <= 0) {
+        result = length;
+        goto done;
+    }
+    length = prepare_for_execution(buffer, length, buffer_size * 2);
+    if (length <= 0) {
+        result = length;
+        goto done;
+    }
+    _PyExecutorObject *executor = make_executor_from_uops(buffer, length, &dependencies, code);
     if (executor == NULL) {
-        return -1;
-    }
-    assert(length <= UOP_MAX_TRACE_LENGTH);
-
-    // Check executor coldness
-    // It's okay if this ends up going negative.
-    if (--tstate->interp->executor_creation_counter == 0) {
-        _Py_set_eval_breaker_bit(tstate, _PY_EVAL_JIT_INVALIDATE_COLD_BIT);
+        if (PyErr_ExceptionMatches(PyExc_RuntimeWarning)) {
+            PyErr_Clear();
+            result = 0;
+        }
+        goto done;
     }
 
-    *exec_ptr = executor;
-    return 1;
+    *executor_ptr = executor;
+    result = 1;
+
+done:
+    PyMem_Free(storage);
+    return result;
 }
 
 
@@ -1733,20 +1902,26 @@ uop_optimize(
 static int
 link_executor(_PyExecutorObject *executor, const _PyBloomFilter *bloom)
 {
+    assert(!_PyExecutor_IsValid(executor));
+    assert(executor->code_weakref != NULL);
+    assert(executor->bloom_array_idx == -1);
     PyInterpreterState *interp = _PyInterpreterState_GET();
+    FT_MUTEX_LOCK(&interp->executor_mutex);
     if (interp->executor_count == interp->executor_capacity) {
         size_t new_cap = interp->executor_capacity ? interp->executor_capacity * 2 : 64;
-        _PyBloomFilter *new_blooms = PyMem_Realloc(
-            interp->executor_blooms, new_cap * sizeof(_PyBloomFilter));
+        _PyBloomFilter *new_blooms = PyMem_Realloc(interp->executor_blooms, new_cap * sizeof(_PyBloomFilter));
         if (new_blooms == NULL) {
+            FT_MUTEX_UNLOCK(&interp->executor_mutex);
+            PyErr_NoMemory();
             return -1;
         }
-        _PyExecutorObject **new_ptrs = PyMem_Realloc(
-            interp->executor_ptrs, new_cap * sizeof(_PyExecutorObject *));
+        _PyExecutorObject **new_ptrs = PyMem_Realloc(interp->executor_ptrs, new_cap * sizeof(_PyExecutorObject *));
         if (new_ptrs == NULL) {
-            /* Revert blooms realloc — the old pointer may have been freed by
-             * a successful realloc, but new_blooms is the valid pointer. */
+            // PyMem_Realloc may have freed the old bloom array, so preserve the
+            // new pointer even though the logical capacity does not change.
             interp->executor_blooms = new_blooms;
+            FT_MUTEX_UNLOCK(&interp->executor_mutex);
+            PyErr_NoMemory();
             return -1;
         }
         interp->executor_blooms = new_blooms;
@@ -1756,156 +1931,124 @@ link_executor(_PyExecutorObject *executor, const _PyBloomFilter *bloom)
     size_t idx = interp->executor_count++;
     interp->executor_blooms[idx] = *bloom;
     interp->executor_ptrs[idx] = executor;
-    executor->vm_data.bloom_array_idx = (int32_t)idx;
+    Py_INCREF(executor);
+    executor->bloom_array_idx = (int32_t)idx;
+    _PyExecutor_SetValid(executor, true);
+    FT_MUTEX_UNLOCK(&interp->executor_mutex);
     return 0;
 }
 
 static void
-unlink_executor(_PyExecutorObject *executor)
+unlink_executor_lock_held(PyInterpreterState *interp, _PyExecutorObject *executor)
 {
-    PyInterpreterState *interp = PyInterpreterState_Get();
-    int32_t idx = executor->vm_data.bloom_array_idx;
+    int32_t idx = executor->bloom_array_idx;
     assert(idx >= 0 && (size_t)idx < interp->executor_count);
     size_t last = --interp->executor_count;
     if ((size_t)idx != last) {
-        /* Swap-remove: move the last element into the vacated slot */
+        // Swap-remove the last element into the vacated slot.
         interp->executor_blooms[idx] = interp->executor_blooms[last];
         interp->executor_ptrs[idx] = interp->executor_ptrs[last];
-        interp->executor_ptrs[idx]->vm_data.bloom_array_idx = idx;
+        interp->executor_ptrs[idx]->bloom_array_idx = idx;
     }
-    executor->vm_data.bloom_array_idx = -1;
+    executor->bloom_array_idx = -1;
 }
 
-/* This must be called by optimizers before using the executor */
-int
-_Py_ExecutorInit(_PyExecutorObject *executor, const _PyBloomFilter *dependency_set)
+// Return a strong reference to the code this executor was compiled for, if it
+// is still alive.
+static PyCodeObject *
+executor_get_code(_PyExecutorObject *executor)
 {
-    executor->vm_data.valid = true;
-    executor->vm_data.pending_deletion = 0;
-    executor->vm_data.code = NULL;
-    if (link_executor(executor, dependency_set) < 0) {
-        return -1;
+    if (executor->code_weakref == NULL) {
+        return NULL;
     }
-    return 0;
+    PyObject *code = NULL;
+    int status = PyWeakref_GetRef(executor->code_weakref, &code);
+    assert(status >= 0);
+    if (status < 0) {
+        PyErr_Clear();
+        return NULL;
+    }
+    assert(code == NULL || PyCode_Check(code));
+    return (PyCodeObject *)code;
 }
 
-static _PyExecutorObject *
-make_cold_executor(uint16_t opcode)
+// Detach the executor from the code object that owns it, if any.
+static void
+executor_detach(_PyExecutorObject *executor, bool was_valid)
 {
-    _PyExecutorObject *cold = allocate_executor(0, 1);
-    if (cold == NULL) {
-        Py_FatalError("Cannot allocate core JIT code");
-    }
-    ((_PyUOpInstruction *)cold->trace)->opcode = opcode;
-    // Cold executors bypass _Py_ExecutorInit().
-    cold->vm_data.valid = true;
-    cold->vm_data.pending_deletion = 0;
-    cold->vm_data.code = NULL;
-
-    // This is initialized to false so we can prevent the executor
-    // from being immediately detected as cold and invalidated.
-    cold->vm_data.cold = false;
-#ifdef _Py_JIT
-    cold->jit_code = NULL;
-    cold->jit_size = 0;
-    if (_PyJIT_Compile(cold, cold->trace, 1)) {
-        _PyExecutor_Free(cold);
-        Py_FatalError("Cannot allocate core JIT code");
-    }
-#endif
-    _Py_SetImmortal((PyObject *)cold);
-    return cold;
-}
-
-_PyExecutorObject *
-_PyExecutor_GetColdExecutor(void)
-{
-    PyInterpreterState *interp = _PyInterpreterState_GET();
-    if (interp->cold_executor == NULL) {
-        return interp->cold_executor = make_cold_executor(_COLD_EXIT_r00);;
-    }
-    return interp->cold_executor;
-}
-
-_PyExecutorObject *
-_PyExecutor_GetColdDynamicExecutor(void)
-{
-    PyInterpreterState *interp = _PyInterpreterState_GET();
-    if (interp->cold_dynamic_executor == NULL) {
-        interp->cold_dynamic_executor = make_cold_executor(_COLD_DYNAMIC_EXIT_r00);
-    }
-    return interp->cold_dynamic_executor;
-}
-
-void
-_PyExecutor_ClearExit(_PyExitData *exit)
-{
-    if (exit == NULL) {
-        return;
-    }
-    _PyExecutorObject *old = exit->executor;
-    if (exit->is_dynamic) {
-        exit->executor = _PyExecutor_GetColdDynamicExecutor();
-    }
-    else {
-        exit->executor = _PyExecutor_GetColdExecutor();
-    }
-    Py_DECREF(old);
-}
-
-/* Detaches the executor from the code object (if any) that
- * holds a reference to it */
-void
-_Py_ExecutorDetach(_PyExecutorObject *executor)
-{
-    PyCodeObject *code = executor->vm_data.code;
+    PyCodeObject *code = executor_get_code(executor);
     if (code == NULL) {
         return;
     }
-    _Py_CODEUNIT *instruction = &_PyCode_CODE(code)[executor->vm_data.index];
-    assert(instruction->op.code == ENTER_EXECUTOR);
-    int index = instruction->op.arg;
-    assert(code->co_executors->executors[index] == executor);
-    instruction->op.code = _PyOpcode_Deopt[executor->vm_data.opcode];
-    instruction->op.arg = executor->vm_data.oparg;
-    executor->vm_data.code = NULL;
-    code->co_executors->executors[index] = NULL;
-    Py_DECREF(executor);
-}
-
-/* Executors can be invalidated at any time,
-   even with a stop-the-world lock held.
-   Consequently it must not run arbitrary code,
-   including Py_DECREF with a non-executor. */
-static void
-executor_invalidate(PyObject *op)
-{
-    _PyExecutorObject *executor = _PyExecutorObject_CAST(op);
-    if (!executor->vm_data.valid) {
+    bool detached = false;
+    Py_BEGIN_CRITICAL_SECTION(code);
+    _PyExecutorObject *current = _PyCode_GetExecutor(code);
+    if (current == executor) {
+        _PyCode_SetExecutor(code, NULL);
+        _PyCode_ResetJITCounter(code);
+        detached = true;
+    }
+    else if (was_valid && current == NULL && _PyCode_GetJITCounter(code) == _Py_JIT_COUNTER_COMPILING) {
+        // Invalidation won the race before this executor was published.
+        _PyCode_ResetJITCounter(code);
+    }
+    Py_END_CRITICAL_SECTION();
+    if (detached) {
+        Py_DECREF(executor);
+    }
+#ifdef Py_GIL_DISABLED
+    if (_PyInterpreterState_GET()->stoptheworld.world_stopped) {
+        // PyWeakref_GetRef succeeded while another strong reference kept the
+        // code alive. With the world stopped, that reference cannot disappear.
+        Py_ssize_t refcount = _Py_ExplicitMergeRefcount((PyObject *)code, -1);
+        assert(refcount > 0);
+        (void)refcount;
         return;
     }
-    executor->vm_data.valid = 0;
-    unlink_executor(executor);
-    executor_clear_exits(executor);
-    _Py_ExecutorDetach(executor);
-    _PyObject_GC_UNTRACK(op);
+#endif
+    _PyObject_XDecRefDelayed((PyObject *)code);
 }
 
-static int
-executor_clear(PyObject *op)
+// Invalidation may run while the world is stopped, so it must not run arbitrary
+// code. The callback-free weakref and internal destructor make decrefs safe.
+static void
+executor_invalidate(_PyExecutorObject *executor)
 {
-    executor_invalidate(op);
-    return 0;
+    Py_INCREF(executor);
+    PyInterpreterState *interp = PyInterpreterState_Get();
+    FT_MUTEX_LOCK(&interp->executor_mutex);
+    bool was_valid = _PyExecutor_IsValid(executor);
+    if (was_valid) {
+        _PyExecutor_SetValid(executor, false);
+        unlink_executor_lock_held(interp, executor);
+    }
+    FT_MUTEX_UNLOCK(&interp->executor_mutex);
+    executor_detach(executor, was_valid);
+    if (was_valid) {
+        Py_DECREF(executor);  // Registry reference.
+    }
+    Py_DECREF(executor);  // Temporary reference.
+}
+
+void
+_Py_ExecutorInvalidate(_PyExecutorObject *executor)
+{
+    executor_invalidate(executor);
 }
 
 void
 _Py_Executor_DependsOn(_PyExecutorObject *executor, void *obj)
 {
-    assert(executor->vm_data.valid);
     PyInterpreterState *interp = _PyInterpreterState_GET();
-    int32_t idx = executor->vm_data.bloom_array_idx;
+    FT_MUTEX_LOCK(&interp->executor_mutex);
+    if (!_PyExecutor_IsValid(executor)) {
+        FT_MUTEX_UNLOCK(&interp->executor_mutex);
+        return;
+    }
+    int32_t idx = executor->bloom_array_idx;
     assert(idx >= 0 && (size_t)idx < interp->executor_count);
     _Py_BloomFilter_Add(&interp->executor_blooms[idx], obj);
+    FT_MUTEX_UNLOCK(&interp->executor_mutex);
 }
 
 /* Invalidate all executors that depend on `obj`
@@ -1925,17 +2068,20 @@ _Py_Executors_InvalidateDependency(PyInterpreterState *interp, void *obj, int is
     }
     /* Clearing an executor can clear others, so we need to make a list of
      * executors to invalidate first */
+    FT_MUTEX_LOCK(&interp->executor_mutex);
     for (size_t i = 0; i < interp->executor_count; i++) {
-        assert(interp->executor_ptrs[i]->vm_data.valid);
+        assert(_PyExecutor_IsValid(interp->executor_ptrs[i]));
         if (bloom_filter_may_contain(&interp->executor_blooms[i], &obj_filter) &&
             PyList_Append(invalidate, (PyObject *)interp->executor_ptrs[i]))
         {
+            FT_MUTEX_UNLOCK(&interp->executor_mutex);
             goto error;
         }
     }
+    FT_MUTEX_UNLOCK(&interp->executor_mutex);
     for (Py_ssize_t i = 0; i < PyList_GET_SIZE(invalidate); i++) {
-        PyObject *exec = PyList_GET_ITEM(invalidate, i);
-        executor_invalidate(exec);
+        _PyExecutorObject *executor = (_PyExecutorObject *)PyList_GET_ITEM(invalidate, i);
+        executor_invalidate(executor);
         if (is_invalidation) {
             OPT_STAT_INC(executors_invalidated);
         }
@@ -1953,59 +2099,22 @@ error:
 void
 _Py_Executors_InvalidateAll(PyInterpreterState *interp, int is_invalidation)
 {
-    while (interp->executor_count > 0) {
-        /* Invalidate from the end to avoid repeated swap-remove shifts */
+    for (;;) {
+        FT_MUTEX_LOCK(&interp->executor_mutex);
+        if (interp->executor_count == 0) {
+            FT_MUTEX_UNLOCK(&interp->executor_mutex);
+            return;
+        }
         _PyExecutorObject *executor = interp->executor_ptrs[interp->executor_count - 1];
-        assert(executor->vm_data.valid);
-        if (executor->vm_data.code) {
-            // Clear the entire code object so its co_executors array be freed:
-            _PyCode_Clear_Executors(executor->vm_data.code);
-        }
-        else {
-            executor_invalidate((PyObject *)executor);
-        }
+        Py_INCREF(executor);
+        FT_MUTEX_UNLOCK(&interp->executor_mutex);
+        executor_invalidate(executor);
+        Py_DECREF(executor);
         if (is_invalidation) {
             OPT_STAT_INC(executors_invalidated);
         }
     }
 }
-
-void
-_Py_Executors_InvalidateCold(PyInterpreterState *interp)
-{
-    /* Scan contiguous executor array */
-    PyObject *invalidate = PyList_New(0);
-    if (invalidate == NULL) {
-        goto error;
-    }
-
-    /* Clearing an executor can deallocate others, so we need to make a list of
-     * executors to invalidate first */
-    for (size_t i = 0; i < interp->executor_count; i++) {
-        _PyExecutorObject *exec = interp->executor_ptrs[i];
-        assert(exec->vm_data.valid);
-
-        if (exec->vm_data.cold && PyList_Append(invalidate, (PyObject *)exec) < 0) {
-            goto error;
-        }
-        else {
-            exec->vm_data.cold = true;
-        }
-    }
-    for (Py_ssize_t i = 0; i < PyList_GET_SIZE(invalidate); i++) {
-        PyObject *exec = PyList_GET_ITEM(invalidate, i);
-        executor_invalidate(exec);
-    }
-    Py_DECREF(invalidate);
-    return;
-error:
-    PyErr_Clear();
-    Py_XDECREF(invalidate);
-    // If we're truly out of memory, wiping out everything is a fine fallback
-    _Py_Executors_InvalidateAll(interp, 0);
-}
-
-#include "record_functions.c.h"
 
 static int
 escape_angles(const char *input, Py_ssize_t size, char *buffer) {
@@ -2053,26 +2162,15 @@ write_str(PyObject *str, FILE *out)
 static int
 find_line_number(PyCodeObject *code, _PyExecutorObject *executor)
 {
-    int code_len = (int)Py_SIZE(code);
-    for (int i = 0; i < code_len; i++) {
-        _Py_CODEUNIT *instr = &_PyCode_CODE(code)[i];
-        int opcode = instr->op.code;
-        if (opcode == ENTER_EXECUTOR) {
-            _PyExecutorObject *exec = code->co_executors->executors[instr->op.arg];
-            if (exec == executor) {
-                return PyCode_Addr2Line(code, i*2);
-            }
-        }
-        i += _PyOpcode_Caches[_Py_GetBaseCodeUnit(code, i).op.code];
+    if (_PyCode_GetExecutor(code) == executor) {
+        return PyCode_Addr2Line(code, 0);
     }
     return -1;
 }
 
 #define RED "#ff0000"
 #define WHITE "#ffffff"
-#define BLUE "#0000ff"
 #define BLACK "#000000"
-#define LOOP "#00c000"
 
 #ifdef Py_STATS
 
@@ -2126,42 +2224,29 @@ write_row_for_uop(_PyExecutorObject *executor, uint32_t i, FILE *out)
         * then the outgoing edge is `{EXEC_NAME}:17 -> {TARGET}`
         * https://graphviz.readthedocs.io/en/stable/manual.html#node-ports-compass
         */
-    _PyUOpInstruction const *inst = &executor->trace[i];
+    _PyUOpInstruction const *inst = &executor->uops[i];
     const char *opname = _PyOpcode_uop_name[inst->opcode];
 #ifdef Py_STATS
-    const char *bg_color = get_background_color(inst, executor->trace[0].execution_count);
-    const char *color = get_foreground_color(inst, executor->trace[0].execution_count);
-    fprintf(out, "        <tr><td port=\"i%d\" border=\"1\" color=\"%s\" bgcolor=\"%s\" ><font color=\"%s\"> %s [%d]&nbsp;--&nbsp; %" PRIu64 "</font></td></tr>\n",
-        i, color, bg_color, color, opname, inst->fitness, inst->execution_count);
+    const char *bg_color = get_background_color(inst, executor->uops[0].execution_count);
+    const char *color = get_foreground_color(inst, executor->uops[0].execution_count);
+    fprintf(out, "        <tr><td port=\"i%d\" border=\"1\" color=\"%s\" bgcolor=\"%s\" ><font color=\"%s\"> %s&nbsp;--&nbsp; %" PRIu64 "</font></td></tr>\n",
+        i, color, bg_color, color, opname, inst->execution_count);
 #else
     const char *color = (_PyUop_Uncached[inst->opcode] == _DEOPT) ? RED : BLACK;
     fprintf(out, "        <tr><td port=\"i%d\" border=\"1\" color=\"%s\" >%s op0=%" PRIu64 "</td></tr>\n", i, color, opname, inst->operand0);
 #endif
 }
 
-static bool
-is_stop(_PyUOpInstruction const *inst)
-{
-    uint16_t base_opcode = _PyUop_Uncached[inst->opcode];
-    return (base_opcode == _EXIT_TRACE || base_opcode == _DEOPT || base_opcode == _JUMP_TO_TOP);
-}
-
-
-/* Writes the node and outgoing edges for a single tracelet in graphviz format.
- * Each tracelet is presented as a table of the uops it contains.
- * If Py_STATS is enabled, execution counts are included.
- *
- * https://graphviz.readthedocs.io/en/stable/manual.html
- * https://graphviz.org/gallery/
- */
+// Write one executor as a Graphviz HTML table. With Py_STATS, each row also
+// includes its execution count.
 static void
 executor_to_gv(_PyExecutorObject *executor, FILE *out)
 {
-    PyCodeObject *code = executor->vm_data.code;
+    PyCodeObject *code = executor_get_code(executor);
     fprintf(out, "executor_%p [\n", executor);
     fprintf(out, "    shape = none\n");
 
-    /* Write the HTML table for the uops */
+    // Write the HTML table for the uops.
     fprintf(out, "    label = <<table border=\"0\" cellspacing=\"0\">\n");
     fprintf(out, "        <tr><td port=\"start\" border=\"1\" ><b>Executor</b></td></tr>\n");
     if (code == NULL) {
@@ -2175,69 +2260,42 @@ executor_to_gv(_PyExecutorObject *executor, FILE *out)
     }
     for (uint32_t i = 0; i < executor->code_size; i++) {
         write_row_for_uop(executor, i, out);
-        if (is_stop(&executor->trace[i])) {
-            break;
-        }
     }
     fprintf(out, "    </table>>\n");
     fprintf(out, "]\n\n");
-
-    /* Write all the outgoing edges */
-    _PyExecutorObject *cold = _PyExecutor_GetColdExecutor();
-    _PyExecutorObject *cold_dynamic = _PyExecutor_GetColdDynamicExecutor();
-    for (uint32_t i = 0; i < executor->code_size; i++) {
-        _PyUOpInstruction const *inst = &executor->trace[i];
-        uint16_t base_opcode = _PyUop_Uncached[inst->opcode];
-        uint16_t flags = _PyUop_Flags[base_opcode];
-        _PyExitData *exit = NULL;
-        if (base_opcode == _JUMP_TO_TOP) {
-            fprintf(out, "executor_%p:i%d -> executor_%p:i%d [color = \"" LOOP "\"]\n", executor, i, executor, inst->jump_target);
-            break;
-        }
-        if (base_opcode == _EXIT_TRACE) {
-            exit = (_PyExitData *)inst->operand0;
-        }
-        else if (flags & HAS_EXIT_FLAG) {
-            assert(inst->format == UOP_FORMAT_JUMP);
-            _PyUOpInstruction const *exit_inst = &executor->trace[inst->jump_target];
-            uint16_t base_exit_opcode = _PyUop_Uncached[exit_inst->opcode];
-            (void)base_exit_opcode;
-            assert(base_exit_opcode == _EXIT_TRACE || base_exit_opcode == _DYNAMIC_EXIT);
-            exit = (_PyExitData *)exit_inst->operand0;
-        }
-        if (exit != NULL) {
-            if (exit->executor == cold || exit->executor == cold_dynamic) {
-#ifdef Py_STATS
-                /* Only mark as have cold exit if it has actually exited */
-                uint64_t diff = inst->execution_count - executor->trace[i+1].execution_count;
-                if (diff) {
-                    fprintf(out, "cold_%p%d [ label = \"%"  PRIu64  "\" shape = ellipse color=\"" BLUE "\" ]\n", executor, i, diff);
-                    fprintf(out, "executor_%p:i%d -> cold_%p%d\n", executor, i, executor, i);
-                }
-#endif
-            }
-            else {
-                fprintf(out, "executor_%p:i%d -> executor_%p:start\n", executor, i, exit->executor);
-            }
-        }
-        if (is_stop(inst)) {
-            break;
-        }
-    }
+    Py_XDECREF(code);
 }
 
-/* Write the graph of all the live tracelets in graphviz format. */
+// Write a stable snapshot of the live executors in Graphviz format.
 int
 _PyDumpExecutors(FILE *out)
 {
-    fprintf(out, "digraph ideal {\n\n");
+    PyInterpreterState *interp = PyInterpreterState_Get();
+    FT_MUTEX_LOCK(&interp->executor_mutex);
+    size_t count = interp->executor_count;
+    _PyExecutorObject **executors = NULL;
+    if (count != 0) {
+        executors = PyMem_Malloc(count * sizeof(*executors));
+        if (executors == NULL) {
+            FT_MUTEX_UNLOCK(&interp->executor_mutex);
+            PyErr_NoMemory();
+            return -1;
+        }
+        for (size_t i = 0; i < count; i++) {
+            executors[i] = (_PyExecutorObject *)Py_NewRef(interp->executor_ptrs[i]);
+        }
+    }
+    FT_MUTEX_UNLOCK(&interp->executor_mutex);
+
+    fprintf(out, "digraph executors {\n\n");
     fprintf(out, "    rankdir = \"LR\"\n\n");
     fprintf(out, "    node [colorscheme=greys9]\n");
-    PyInterpreterState *interp = PyInterpreterState_Get();
-    for (size_t i = 0; i < interp->executor_count; i++) {
-        executor_to_gv(interp->executor_ptrs[i], out);
+    for (size_t i = 0; i < count; i++) {
+        executor_to_gv(executors[i], out);
+        Py_DECREF(executors[i]);
     }
     fprintf(out, "}\n\n");
+    PyMem_Free(executors);
     return 0;
 }
 
@@ -2248,13 +2306,6 @@ _PyDumpExecutors(FILE *out)
 {
     PyErr_SetString(PyExc_NotImplementedError, "No JIT available");
     return -1;
-}
-
-void
-_PyExecutor_Free(struct _PyExecutorObject *self)
-{
-    /* This should never be called */
-    Py_UNREACHABLE();
 }
 
 #endif /* _Py_TIER2 */

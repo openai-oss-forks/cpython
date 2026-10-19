@@ -15,13 +15,6 @@ typedef struct {
     PyObject *_co_freevars;
 } _PyCoCached;
 
-typedef struct {
-    int size;
-    int capacity;
-    struct _PyExecutorObject *executors[1];
-} _PyExecutorArray;
-
-
 #ifdef Py_GIL_DISABLED
 
 /* Each thread specializes a thread-local copy of the bytecode in free-threaded
@@ -101,12 +94,13 @@ typedef struct {
     PyObject *co_qualname;        /* unicode (qualname, for reference) */      \
     PyObject *co_linetable;       /* bytes object that holds location info */  \
     PyObject *co_weakreflist;     /* to support weakrefs to code objects */    \
-    _PyExecutorArray *co_executors;      /* executors from optimizer */        \
+    struct _PyExecutorObject *co_executor; /* method executor */               \
     _PyCoCached *_co_cached;      /* cached co_* attributes */                 \
     uintptr_t _co_instrumentation_version; /* current instrumentation version */ \
     struct _PyCoMonitoringData *_co_monitoring; /* Monitoring data */          \
     _PyCode_DEF_UNIQUE_ID()                                                    \
     int _co_firsttraceable;       /* index of first traceable instruction */   \
+    uint32_t _co_jit_counter;     /* method JIT warmup state */                \
     /* Scratch space for extra data relating to the code object.               \
        Type is a void* to keep the format private in codeobject.c to force     \
        people to go through the proper APIs. */                                \

@@ -802,7 +802,9 @@
                 DTRACE_FUNCTION_ENTRY();
                 LLTRACE_RESUME_FRAME();
             }
-            DISPATCH();
+            assert(stack_pointer == _PyFrame_GetStackPointer(frame));
+            _PyFrame_StackPointerValidate(frame);
+            JUMP_TO_LABEL(dispatch_frame);
         }
 
         TARGET(BINARY_OP_SUBSCR_LIST_INT) {
@@ -2080,7 +2082,9 @@
                 DTRACE_FUNCTION_ENTRY();
                 LLTRACE_RESUME_FRAME();
             }
-            DISPATCH();
+            assert(stack_pointer == _PyFrame_GetStackPointer(frame));
+            _PyFrame_StackPointerValidate(frame);
+            JUMP_TO_LABEL(dispatch_frame);
         }
 
         TARGET(CALL_BOUND_METHOD_EXACT_ARGS) {
@@ -2230,7 +2234,9 @@
                 DTRACE_FUNCTION_ENTRY();
                 LLTRACE_RESUME_FRAME();
             }
-            DISPATCH();
+            assert(stack_pointer == _PyFrame_GetStackPointer(frame));
+            _PyFrame_StackPointerValidate(frame);
+            JUMP_TO_LABEL(dispatch_frame);
         }
 
         TARGET(CALL_BOUND_METHOD_GENERAL) {
@@ -2366,7 +2372,9 @@
                 DTRACE_FUNCTION_ENTRY();
                 LLTRACE_RESUME_FRAME();
             }
-            DISPATCH();
+            assert(stack_pointer == _PyFrame_GetStackPointer(frame));
+            _PyFrame_StackPointerValidate(frame);
+            JUMP_TO_LABEL(dispatch_frame);
         }
 
         TARGET(CALL_BUILTIN_CLASS) {
@@ -2998,7 +3006,9 @@
                 DTRACE_FUNCTION_ENTRY();
                 LLTRACE_RESUME_FRAME();
             }
-            DISPATCH();
+            assert(stack_pointer == _PyFrame_GetStackPointer(frame));
+            _PyFrame_StackPointerValidate(frame);
+            JUMP_TO_LABEL(dispatch_frame);
         }
 
         TARGET(CALL_FUNCTION_EX) {
@@ -3630,7 +3640,9 @@
                 DTRACE_FUNCTION_ENTRY();
                 LLTRACE_RESUME_FRAME();
             }
-            DISPATCH();
+            assert(stack_pointer == _PyFrame_GetStackPointer(frame));
+            _PyFrame_StackPointerValidate(frame);
+            JUMP_TO_LABEL(dispatch_frame);
         }
 
         TARGET(CALL_KW_NON_PY) {
@@ -3827,7 +3839,9 @@
                 DTRACE_FUNCTION_ENTRY();
                 LLTRACE_RESUME_FRAME();
             }
-            DISPATCH();
+            assert(stack_pointer == _PyFrame_GetStackPointer(frame));
+            _PyFrame_StackPointerValidate(frame);
+            JUMP_TO_LABEL(dispatch_frame);
         }
 
         TARGET(CALL_LEN) {
@@ -4701,7 +4715,9 @@
                 DTRACE_FUNCTION_ENTRY();
                 LLTRACE_RESUME_FRAME();
             }
-            DISPATCH();
+            assert(stack_pointer == _PyFrame_GetStackPointer(frame));
+            _PyFrame_StackPointerValidate(frame);
+            JUMP_TO_LABEL(dispatch_frame);
         }
 
         TARGET(CALL_PY_GENERAL) {
@@ -4808,7 +4824,9 @@
                 DTRACE_FUNCTION_ENTRY();
                 LLTRACE_RESUME_FRAME();
             }
-            DISPATCH();
+            assert(stack_pointer == _PyFrame_GetStackPointer(frame));
+            _PyFrame_StackPointerValidate(frame);
+            JUMP_TO_LABEL(dispatch_frame);
         }
 
         TARGET(CALL_STR_1) {
@@ -6141,56 +6159,6 @@
             DISPATCH();
         }
 
-        TARGET(ENTER_EXECUTOR) {
-            #if _Py_TAIL_CALL_INTERP
-            int opcode = ENTER_EXECUTOR;
-            (void)(opcode);
-            #endif
-            _Py_CODEUNIT* const this_instr = next_instr;
-            (void)this_instr;
-            frame->instr_ptr = next_instr;
-            next_instr += 1;
-            INSTRUCTION_STATS(ENTER_EXECUTOR);
-            opcode = ENTER_EXECUTOR;
-            #ifdef _Py_TIER2
-            PyCodeObject *code = _PyFrame_GetCode(frame);
-            _PyExecutorObject *executor = code->co_executors->executors[oparg & 255];
-            if (IS_JIT_TRACING()) {
-                int og_opcode = executor->vm_data.opcode;
-                int og_oparg = (oparg & ~255) | executor->vm_data.oparg;
-                next_instr = this_instr;
-                if (_PyJit_EnterExecutorShouldStopTracing(og_opcode)) {
-                    if (_PyOpcode_Caches[_PyOpcode_Deopt[og_opcode]]) {
-                        PAUSE_ADAPTIVE_COUNTER(this_instr[1].counter);
-                    }
-                    opcode = og_opcode;
-                    oparg = og_oparg;
-                    DISPATCH_GOTO_NON_TRACING();
-                }
-                JUMP_TO_LABEL(stop_tracing);
-            }
-            assert(executor->vm_data.index == INSTR_OFFSET() - 1);
-            assert(executor->vm_data.code == code);
-            assert(executor->vm_data.valid);
-            assert(tstate->current_executor == NULL);
-            uintptr_t iversion = FT_ATOMIC_LOAD_UINTPTR_ACQUIRE(code->_co_instrumentation_version);
-            if (_Py_atomic_load_uintptr_relaxed(&tstate->eval_breaker) != iversion) {
-                opcode = executor->vm_data.opcode;
-                oparg = (oparg & ~255) | executor->vm_data.oparg;
-                next_instr = this_instr;
-                if (_PyOpcode_Caches[_PyOpcode_Deopt[opcode]]) {
-                    PAUSE_ADAPTIVE_COUNTER(this_instr[1].counter);
-                }
-                DISPATCH_GOTO();
-            }
-            assert(executor != tstate->interp->cold_executor);
-            tstate->jit_exit = NULL;
-            TIER1_TO_TIER2(executor);
-            #else
-            Py_FatalError("ENTER_EXECUTOR is not supported in this build");
-            #endif /* _Py_TIER2 */
-        }
-
         TARGET(EXIT_INIT_CHECK) {
             #if _Py_TAIL_CALL_INTERP
             int opcode = EXIT_INIT_CHECK;
@@ -6434,7 +6402,9 @@
                 DTRACE_FUNCTION_ENTRY();
                 LLTRACE_RESUME_FRAME();
             }
-            DISPATCH();
+            assert(stack_pointer == _PyFrame_GetStackPointer(frame));
+            _PyFrame_StackPointerValidate(frame);
+            JUMP_TO_LABEL(dispatch_frame);
         }
 
         TARGET(FOR_ITER_LIST) {
@@ -8460,8 +8430,6 @@
             int opcode = JUMP_BACKWARD_JIT;
             (void)(opcode);
             #endif
-            _Py_CODEUNIT* const this_instr = next_instr;
-            (void)this_instr;
             frame->instr_ptr = next_instr;
             next_instr += 2;
             INSTRUCTION_STATS(JUMP_BACKWARD_JIT);
@@ -8482,31 +8450,15 @@
                 assert(oparg <= INSTR_OFFSET());
                 JUMPBY(-oparg);
             }
-            // _JIT
+            // _JIT_BACKEDGE
             {
                 #ifdef _Py_TIER2
-                bool is_resume = this_instr->op.code == RESUME_CHECK_JIT;
-                _Py_BackoffCounter counter = this_instr[1].counter;
-                if ((backoff_counter_triggers(counter) &&
-                        !IS_JIT_TRACING() &&
-                        (this_instr->op.code == JUMP_BACKWARD_JIT || is_resume)) &&
-                    next_instr->op.code != ENTER_EXECUTOR) {
-                    _Py_CODEUNIT *insert_exec_at = this_instr;
-                    for (int tmp = oparg; tmp > 255; tmp >>= 8) {
-                        insert_exec_at--;
-                    }
-                    int succ = _PyJit_TryInitializeTracing(tstate, frame, this_instr, insert_exec_at,
-                        is_resume ? insert_exec_at : next_instr, stack_pointer, 0, NULL, oparg, NULL);
-                    if (succ) {
-                        ENTER_TRACING();
-                    }
-                    else {
-                        this_instr[1].counter = restart_backoff_counter(counter);
-                    }
-                }
-                else {
-                    ADVANCE_ADAPTIVE_COUNTER(this_instr[1].counter);
-                }
+                PyCodeObject *code = _PyFrame_GetCode(frame);
+                assert(stack_pointer == _PyFrame_GetStackPointer(frame));
+                _PyFrame_StackPointerValidate(frame);
+                uint32_t counter = _PyCode_GetJITCounter(code);
+                _PyFrame_StackPointerInvalidate(frame);
+                (void)_PyCode_WarmupJIT(code, counter, _Py_JIT_BACKEDGE_WARMUP);
                 #endif
             }
             DISPATCH();
@@ -8934,7 +8886,9 @@
                 DTRACE_FUNCTION_ENTRY();
                 LLTRACE_RESUME_FRAME();
             }
-            DISPATCH();
+            assert(stack_pointer == _PyFrame_GetStackPointer(frame));
+            _PyFrame_StackPointerValidate(frame);
+            JUMP_TO_LABEL(dispatch_frame);
         }
 
         TARGET(LOAD_ATTR_INSTANCE_VALUE) {
@@ -9458,7 +9412,9 @@
                 DTRACE_FUNCTION_ENTRY();
                 LLTRACE_RESUME_FRAME();
             }
-            DISPATCH();
+            assert(stack_pointer == _PyFrame_GetStackPointer(frame));
+            _PyFrame_StackPointerValidate(frame);
+            JUMP_TO_LABEL(dispatch_frame);
         }
 
         TARGET(LOAD_ATTR_SLOT) {
@@ -11354,7 +11310,7 @@
                 (void)counter;
                 _PyFrame_SetStackPointer(frame, stack_pointer);
                 _PyFrame_StackPointerValidate(frame);
-                _Py_Specialize_Resume(this_instr, tstate, frame);
+                _Py_Specialize_Resume(this_instr, tstate);
                 _PyFrame_StackPointerInvalidate(frame);
             }
             // _CHECK_PERIODIC_IF_NOT_YIELD_FROM
@@ -11408,75 +11364,6 @@
                 JUMP_TO_PREDICTED(RESUME);
             }
             #endif
-            DISPATCH();
-        }
-
-        TARGET(RESUME_CHECK_JIT) {
-            #if _Py_TAIL_CALL_INTERP
-            int opcode = RESUME_CHECK_JIT;
-            (void)(opcode);
-            #endif
-            _Py_CODEUNIT* const this_instr = next_instr;
-            (void)this_instr;
-            frame->instr_ptr = next_instr;
-            next_instr += 2;
-            INSTRUCTION_STATS(RESUME_CHECK_JIT);
-            static_assert(1 == 1, "incorrect cache size");
-            /* Skip 1 cache entry */
-            // _RESUME_CHECK
-            {
-                #if defined(__EMSCRIPTEN__)
-                if (_Py_emscripten_signal_clock == 0) {
-                    UPDATE_MISS_STATS(RESUME);
-                    assert(_PyOpcode_Deopt[opcode] == (RESUME));
-                    JUMP_TO_PREDICTED(RESUME);
-                }
-                _Py_emscripten_signal_clock -= Py_EMSCRIPTEN_SIGNAL_HANDLING;
-                #endif
-                uintptr_t eval_breaker = _Py_atomic_load_uintptr_relaxed(&tstate->eval_breaker);
-                uintptr_t version = FT_ATOMIC_LOAD_UINTPTR_ACQUIRE(_PyFrame_GetCode(frame)->_co_instrumentation_version);
-                assert((version & _PY_EVAL_EVENTS_MASK) == 0);
-                if (eval_breaker != version) {
-                    UPDATE_MISS_STATS(RESUME);
-                    assert(_PyOpcode_Deopt[opcode] == (RESUME));
-                    JUMP_TO_PREDICTED(RESUME);
-                }
-                #ifdef Py_GIL_DISABLED
-                if (frame->tlbc_index !=
-                    ((_PyThreadStateImpl *)tstate)->tlbc_index) {
-                    UPDATE_MISS_STATS(RESUME);
-                    assert(_PyOpcode_Deopt[opcode] == (RESUME));
-                    JUMP_TO_PREDICTED(RESUME);
-                }
-                #endif
-            }
-            // _JIT
-            {
-                #ifdef _Py_TIER2
-                bool is_resume = this_instr->op.code == RESUME_CHECK_JIT;
-                _Py_BackoffCounter counter = this_instr[1].counter;
-                if ((backoff_counter_triggers(counter) &&
-                        !IS_JIT_TRACING() &&
-                        (this_instr->op.code == JUMP_BACKWARD_JIT || is_resume)) &&
-                    next_instr->op.code != ENTER_EXECUTOR) {
-                    _Py_CODEUNIT *insert_exec_at = this_instr;
-                    for (int tmp = oparg; tmp > 255; tmp >>= 8) {
-                        insert_exec_at--;
-                    }
-                    int succ = _PyJit_TryInitializeTracing(tstate, frame, this_instr, insert_exec_at,
-                        is_resume ? insert_exec_at : next_instr, stack_pointer, 0, NULL, oparg, NULL);
-                    if (succ) {
-                        ENTER_TRACING();
-                    }
-                    else {
-                        this_instr[1].counter = restart_backoff_counter(counter);
-                    }
-                }
-                else {
-                    ADVANCE_ADAPTIVE_COUNTER(this_instr[1].counter);
-                }
-                #endif
-            }
             DISPATCH();
         }
 
@@ -11799,7 +11686,9 @@
                 DTRACE_FUNCTION_ENTRY();
                 LLTRACE_RESUME_FRAME();
             }
-            DISPATCH();
+            assert(stack_pointer == _PyFrame_GetStackPointer(frame));
+            _PyFrame_StackPointerValidate(frame);
+            JUMP_TO_LABEL(dispatch_frame);
         }
 
         TARGET(SEND_VIRTUAL) {
@@ -13140,86 +13029,6 @@
             DISPATCH();
         }
 
-        TARGET(TRACE_RECORD) {
-            #if _Py_TAIL_CALL_INTERP
-            int opcode = TRACE_RECORD;
-            (void)(opcode);
-            #endif
-            _Py_CODEUNIT* const prev_instr = frame->instr_ptr;
-            _Py_CODEUNIT* const this_instr = next_instr;
-            (void)this_instr;
-            frame->instr_ptr = next_instr;
-            next_instr += 1;
-            INSTRUCTION_STATS(TRACE_RECORD);
-            opcode = TRACE_RECORD;
-            #if _Py_TIER2
-            assert(IS_JIT_TRACING());
-            next_instr = this_instr;
-            frame->instr_ptr = prev_instr;
-            opcode = next_instr->op.code;
-            bool stop_tracing = (
-                                 opcode == WITH_EXCEPT_START ||
-                                 opcode == RERAISE ||
-                                 opcode == CLEANUP_THROW ||
-                                 opcode == PUSH_EXC_INFO ||
-                                 opcode == INTERPRETER_EXIT ||
-                                 (opcode >= MIN_INSTRUMENTED_OPCODE && opcode != ENTER_EXECUTOR)
-            );
-            _PyThreadStateImpl *_tstate = (_PyThreadStateImpl *)tstate;
-            _PyJitTracerState *tracer = _tstate->jit_tracer_state;
-            assert(tracer != NULL);
-            _PyFrame_SetStackPointer(frame, stack_pointer);
-            _PyFrame_StackPointerValidate(frame);
-            int full = !_PyJit_translate_single_bytecode_to_trace(tstate, frame, next_instr, stop_tracing ? _DEOPT : 0);
-            _PyFrame_StackPointerInvalidate(frame);
-            if (full) {
-                LEAVE_TRACING();
-                assert(stack_pointer == _PyFrame_GetStackPointer(frame));
-                _PyFrame_StackPointerValidate(frame);
-                int err = stop_tracing_and_jit(tstate, frame);
-                _PyFrame_StackPointerInvalidate(frame);
-                if (err < 0) {
-                    JUMP_TO_LABEL(error);
-                }
-                DISPATCH();
-            }
-            for (int i = 0; i < tracer->prev_state.recorded_count; i++) {
-                assert(stack_pointer == _PyFrame_GetStackPointer(frame));
-                _PyFrame_StackPointerValidate(frame);
-                Py_CLEAR(tracer->prev_state.recorded_values[i]);
-                _PyFrame_StackPointerInvalidate(frame);
-            }
-            tracer->prev_state.recorded_count = 0;
-            tracer->prev_state.instr = next_instr;
-            PyObject *prev_code = PyStackRef_AsPyObjectBorrow(frame->f_executable);
-            if (tracer->prev_state.instr_code != (PyCodeObject *)prev_code) {
-                assert(stack_pointer == _PyFrame_GetStackPointer(frame));
-                _PyFrame_StackPointerValidate(frame);
-                Py_SETREF(tracer->prev_state.instr_code, (PyCodeObject*)Py_NewRef((prev_code)));
-                _PyFrame_StackPointerInvalidate(frame);
-            }
-            tracer->prev_state.instr_frame = frame;
-            tracer->prev_state.instr_oparg = oparg;
-            tracer->prev_state.instr_stacklevel = PyStackRef_IsNone(frame->f_executable) ? 2 : STACK_LEVEL();
-            if (_PyOpcode_Caches[_PyOpcode_Deopt[opcode]]
-                // Branch opcodes use the cache for branch history, not
-                // specialization counters.  Don't reset it.
-                && !IS_CONDITIONAL_JUMP_OPCODE(opcode)) {
-                (&next_instr[1])->counter = trigger_backoff_counter();
-            }
-            const _PyOpcodeRecordEntry *record_entry = &_PyOpcode_RecordEntries[opcode];
-            for (int i = 0; i < record_entry->count; i++) {
-                _Py_RecordFuncPtr doesnt_escape = _PyOpcode_RecordFunctions[record_entry->indices[i]];
-                doesnt_escape(frame, stack_pointer, oparg, &tracer->prev_state.recorded_values[i]);
-            }
-            tracer->prev_state.recorded_count = record_entry->count;
-            DISPATCH_GOTO_NON_TRACING();
-            #else
-            (void)prev_instr;
-            Py_FatalError("JIT instruction executed in non-jit build.");
-            #endif
-        }
-
         TARGET(UNARY_INVERT) {
             #if _Py_TAIL_CALL_INTERP
             int opcode = UNARY_INVERT;
@@ -13728,7 +13537,6 @@ JUMP_TO_LABEL(error);
             #endif
             _PyFrame_SetStackPointer(frame, stack_pointer);
             _PyFrame_StackPointerValidate(frame);
-            STOP_TRACING();
             stack_pointer = _PyFrame_GetStackPointer(frame);
             _PyFrame_StackPointerInvalidate(frame);
             assert(frame->owner != FRAME_OWNED_BY_INTERPRETER);
@@ -13755,7 +13563,6 @@ JUMP_TO_LABEL(error);
 
         LABEL(exception_unwind)
         {
-            STOP_TRACING();
             int offset = INSTR_OFFSET()-1;
             int level, handler, lasti;
             int handled = get_exception_handler(_PyFrame_GetCode(frame), offset, &level, &handler, &lasti);
@@ -13857,38 +13664,78 @@ JUMP_TO_LABEL(error);
             frame->lltrace = lltrace;
             assert(!_PyErr_Occurred(tstate));
             #endif
+            JUMP_TO_LABEL(dispatch_frame);
+        }
+
+        LABEL(dispatch_frame)
+        {
             stack_pointer = _PyFrame_GetStackPointer(frame);
             _PyFrame_StackPointerInvalidate(frame);
             #if _Py_TAIL_CALL_INTERP
             int opcode;
             #endif
-            DISPATCH();
-        }
-
-        #if _Py_TAIL_CALL_INTERP && !defined(_Py_TIER2)
-        Py_GCC_ATTRIBUTE((unused))
-        #endif
-        LABEL(stop_tracing)
-        {
-            #if _Py_TIER2
-            assert(IS_JIT_TRACING());
-            int opcode = next_instr->op.code;
-            _PyFrame_SetStackPointer(frame, stack_pointer);
-            _PyFrame_StackPointerValidate(frame);
-            _PyJit_translate_single_bytecode_to_trace(tstate, frame, NULL, _EXIT_TRACE);
-            _PyFrame_StackPointerInvalidate(frame);
-            LEAVE_TRACING();
-            assert(stack_pointer == _PyFrame_GetStackPointer(frame));
-            _PyFrame_StackPointerValidate(frame);
-            int err = stop_tracing_and_jit(tstate, frame);
-            _PyFrame_StackPointerInvalidate(frame);
-            if (err < 0) {
-                JUMP_TO_LABEL(error);
-            }
-            DISPATCH_GOTO_NON_TRACING();
-            #else
-            Py_FatalError("JIT label executed in non-jit build.");
+            #ifdef _Py_TIER2
+            bool at_entry = tstate->interp->jit && next_instr == _PyFrame_GetBytecode(frame);
+            #ifdef Py_GIL_DISABLED
+            at_entry = at_entry && frame->tlbc_index == ((_PyThreadStateImpl *)tstate)->tlbc_index;
             #endif
+            if (at_entry) {
+                PyCodeObject *code = _PyFrame_GetCode(frame);
+                #ifdef Py_GIL_DISABLED
+                assert(stack_pointer == _PyFrame_GetStackPointer(frame));
+                _PyFrame_StackPointerValidate(frame);
+                _PyExecutorObject *executor = (_PyExecutorObject *)_Py_XGetRef((PyObject **)&code->co_executor);
+                _PyFrame_StackPointerInvalidate(frame);
+                #else
+                assert(stack_pointer == _PyFrame_GetStackPointer(frame));
+                _PyFrame_StackPointerValidate(frame);
+                _PyExecutorObject *executor = (_PyExecutorObject *)Py_XNewRef(_PyCode_GetExecutor(code));
+                _PyFrame_StackPointerInvalidate(frame);
+                #endif
+                if (executor == NULL) {
+                    assert(stack_pointer == _PyFrame_GetStackPointer(frame));
+                    _PyFrame_StackPointerValidate(frame);
+                    uint32_t counter = _PyCode_GetJITCounter(code);
+                    _PyFrame_StackPointerInvalidate(frame);
+                    if (!_PyCode_WarmupJIT(code, counter, _Py_JIT_ENTRY_WARMUP)) {
+                        DISPATCH();
+                    }
+                }
+                uintptr_t eval_breaker = _Py_atomic_load_uintptr_relaxed(&tstate->eval_breaker);
+                uintptr_t instrumentation_version = FT_ATOMIC_LOAD_UINTPTR_ACQUIRE(code->_co_instrumentation_version);
+                bool events_clear = eval_breaker == instrumentation_version;
+                #if defined(__EMSCRIPTEN__)
+                events_clear = events_clear && _Py_emscripten_signal_clock != 0;
+                #endif
+                if (!events_clear) {
+                    assert(stack_pointer == _PyFrame_GetStackPointer(frame));
+                    _PyFrame_StackPointerValidate(frame);
+                    Py_XDECREF(executor);
+                    _PyFrame_StackPointerInvalidate(frame);
+                    DISPATCH();
+                }
+                if (executor != NULL) {
+                    TIER1_TO_TIER2(executor);
+                }
+                assert(stack_pointer == _PyFrame_GetStackPointer(frame));
+                _PyFrame_StackPointerValidate(frame);
+                int optimized = _PyOptimizer_Optimize(frame, &executor);
+                _PyFrame_StackPointerInvalidate(frame);
+                if (optimized < 0) {
+                    JUMP_TO_LABEL(exit_unwind);
+                }
+                if (optimized) {
+                    TIER1_TO_TIER2(executor);
+                }
+                #if !defined(__EMSCRIPTEN__)
+                if (next_instr->op.code == RESUME_CHECK) {
+                    assert(_PyOpcode_Caches[RESUME] == 1);
+                    next_instr += 2;
+                }
+                #endif
+            }
+            #endif
+            DISPATCH();
         }
 
 /* END LABELS */

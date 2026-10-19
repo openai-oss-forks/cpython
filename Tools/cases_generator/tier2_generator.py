@@ -67,7 +67,6 @@ class Tier2Emitter(Emitter):
     def __init__(self, out: CWriter, labels: dict[str, Label], exit_cache_depth: int):
         super().__init__(out, labels)
         self._replacers["oparg"] = self.oparg
-        self._replacers["IP_OFFSET_OF"] = self.ip_offset_of
         self.exit_cache_depth = exit_cache_depth
 
     def goto_error(self, offset: int, storage: Storage) -> str:
@@ -123,25 +122,6 @@ class Tier2Emitter(Emitter):
         one = next(tkn_iter)
         assert one.text == "1"
         self.out.emit_at(uop.name[-1], tkn)
-        return True
-
-    def ip_offset_of(
-        self,
-        tkn: Token,
-        tkn_iter: TokenIterator,
-        uop: CodeSection,
-        storage: Storage,
-        inst: Instruction | None,
-    ) -> bool:
-        assert uop.name.startswith("_GUARD_IP")
-        # LPAREN
-        next(tkn_iter)
-        tok = next(tkn_iter)
-        self.emit(f" OFFSET_OF_{tok.text};\n")
-        # RPAREN
-        next(tkn_iter)
-        # SEMI
-        next(tkn_iter)
         return True
 
     def tier2_to_tier2(
@@ -266,8 +246,6 @@ def generate_tier2(
         if uop.properties.tier == 1:
             continue
         if uop.is_super():
-            continue
-        if uop.properties.records_value:
             continue
         why_not_viable = uop.why_not_viable()
         if why_not_viable is not None:

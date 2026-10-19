@@ -34,7 +34,7 @@ def generate_uop_ids(
         # integer literals (they are used in preprocessor #if conditions,
         # which cannot see enum constants).
         next_id = start_id
-        PRE_DEFINED = {"_EXIT_TRACE", "_SET_IP"}
+        PRE_DEFINED = {"_EXIT", "_SET_IP"}
 
         uops = [(uop.name, uop) for uop in analysis.uops.values()]
         # Sort so that _BASE comes immediately before _BASE_0, etc.  Split the
@@ -54,8 +54,8 @@ def generate_uop_ids(
         # removing a uop only changes its own line (plus the MAX_* macros)
         # instead of renumbering, and therefore rewriting, every line below it.
         out.emit("enum {\n")
-        # _EXIT_TRACE and _SET_IP are first by convention.
-        out.emit(f"_EXIT_TRACE = {start_id},\n")
+        # _EXIT and _SET_IP are first by convention.
+        out.emit(f"_EXIT = {start_id},\n")
         next_id += 1
         out.emit("_SET_IP,\n")
         next_id += 1
@@ -77,8 +77,6 @@ def generate_uop_ids(
         reg_labels: list[str] = []
         for name, uop in sorted(uops):
             if uop.properties.tier == 1:
-                continue
-            if uop.properties.records_value:
                 continue
             for inputs, outputs, _ in sorted(get_uop_cache_depths(uop)):
                 reg_labels.append(f"{name}_r{inputs}{outputs}")
